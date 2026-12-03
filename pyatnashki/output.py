@@ -1,6 +1,5 @@
 """Тексты файлов результатов."""
-from .config import BAD_FORMAT_TEXT, DIRS, MAX_CELLS, NO_SOLUTION_TEXT
-from .solver import move_stats
+from .config import BAD_FORMAT_TEXT, DIRS, NO_SOLUTION_TEXT
 
 
 def bad_format(reason):
@@ -11,15 +10,11 @@ def no_solution():
     return NO_SOLUTION_TEXT + "\n"
 
 
-def too_large():
-    return f"Поле слишком велико для точного метода (N*M > {MAX_CELLS})\n"
-
-
 def node_limit(max_nodes):
     return f"Превышен лимит поиска ({max_nodes} узлов)\n"
 
 
-def solution(prob, moves):
+def solution(prob, moves, st):
     """DATA + COST + ORDER + строка с целевой функцией."""
     w = len(str(prob.tiles))
     out = ["DATA", f"SIZE {prob.N} {prob.M}"]
@@ -29,7 +24,6 @@ def solution(prob, moves):
     out += ["/", "COST", " ".join(map(str, prob.cost)) + " /", "ORDER"]
     out += [f"{t} {DIRS[d]}" for t, d in moves]
     out.append("/")
-    st = move_stats(prob, moves)
     c = st.counts
     out.append(f"-- ходов {len(moves)} (U {c[0]}, D {c[1]}, L {c[2]}, R {c[3]}), "
                f"стоимость {st.cost}, P = {st.P}, F = {st.F}")
@@ -47,10 +41,6 @@ def check_ok(n_moves, cost, P, F):
     return f"ORDER корректен: ходов {n_moves}, стоимость {cost}, P = {P}, F = {F}"
 
 
-def check_incomplete(P, tiles):
+def check_incomplete(P, tiles, cost, F):
     return (f"ORDER корректен, но не приводит к конечному расположению: на своих местах "
-            f"{P} из {tiles} фишек; целевая функция не рассчитывается")
-
-
-def optimum_note(stats, n_moves):
-    return f"-- оптимальное решение: ходов {n_moves}, стоимость {stats.cost}, F = {stats.F}"
+            f"{P} из {tiles} фишек, стоимость {cost}, F = {F}")

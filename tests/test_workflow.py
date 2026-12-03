@@ -1,0 +1,66 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+from pyatnashki.parsing import FormatError, parse_text
+from pyatnashki.pipeline import process_file
+from pyatnashki.solver import NODE_LIMIT, SOLVED, check_order, cost_of, solve_optimal
+
+
+class PuzzleWorkflowTests(TestCase):
+    def process(self, text, max_nodes=1000):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "input.txt"
+            path.write_text(text, encoding="utf-8")
+            return process_file(path, max_nodes)
+
+    def test_blank_and_block_terminator(self):
+        board = "DATA\nSIZE 1 2\n= 1/ -- конец блока\n"
+        self.assertEqual(parse_text(board).cost, [1, 1, 1, 1])
+        for invalid in (board.replace("=", "0"), board.replace("=", "_"), board.replace("/", "")):
+            with self.subTest(invalid=invalid), self.assertRaises(FormatError):
+                parse_text(invalid)
+        with self.assertRaises(FormatError):
+            parse_text(board + "ORDER\n1 UD\n/\n")
+        result = self.process(board)
+        self.assertEqual((result.moves, result.cost, result.F), (1, 1, 99))
+
+    def test_unsolvable_and_limit_are_distinct(self):
+        unsolvable = self.process("DATA\nSIZE 2 2\n2 1\n3 =\n/\n")
+        self.assertEqual(unsolvable.text, "Решение не существует\n")
+        problem = parse_text("DATA\nSIZE 2 2\n1 2\n= 3\n/\n")
+        self.assertEqual(solve_optimal(problem, 1)[0], NODE_LIMIT)
+
+    def test_order_only_simulates_and_scores_legal_prefix(self):
+        board = "DATA\nSIZE 2 3\n1 2 3\n4 = 5\n/\nORDER\n"
+        with patch("pyatnashki.pipeline.solve_optimal", side_effect=AssertionError):
+            partial = self.process(board + "/\n")
+            complete = self.process(board + "5 L\n/\n")
+            illegal = self.process(board + "5 L\n5 L\n/\n")
+            self.assertEqual((partial.result, partial.F), ("ORDER не собирает поле", 400))
+            self.assertEqual((complete.result, complete.F), ("ORDER корректен", 499))
+            self.assertEqual(illegal.result, "ORDER некорректен")
+            self.assertIn("ход 2", illegal.text)
+            unsolvable = self.process("DATA\nSIZE 2 2\n2 1\n3 =\n/\nORDER\n/\n")
+            self.assertIn("Решение не существует", unsolvable.text)
+            self.assertEqual(unsolvable.moves, 0)
+
+    def test_shorter_solution_wins_over_cheaper_solution(self):
+        problem = parse_text("DATA\nSIZE 3 3\n1 8 2\n= 6 3\n4 7 5\n/\nCOST\n7 7 0 0 /\n")
+        code, problem.order, _ = solve_optimal(problem, 1000)
+        self.assertEqual(code, SOLVED)
+        checked = check_order(problem)
+        self.assertEqual(checked.final, list(range(1, 9)) + [0])
+        # Полный перебор даёт 13 ходов за 35, но кратчайший путь занимает 11.
+        self.assertEqual((len(problem.order), cost_of(problem.cost, checked.counts)), (11, 49))
+
+    def test_search_above_the_previous_size_limit(self):
+        n = 100
+        board = list(range(1, n * n - 1)) + [0, n * n - 1]
+        rows = [" ".join(str(tile) if tile else "=" for tile in board[i:i + n])
+                for i in range(0, len(board), n)]
+        text = "\n".join(["DATA", "SIZE 100 100", *rows, "/", "COST", "0 0 100000000000000000000 0 /"])
+        result = self.process(text)
+        self.assertEqual((result.moves, result.P, result.cost), (1, 9999, 10**20))
+        self.assertIn("9999 L\n/\n", result.text)

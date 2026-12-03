@@ -3,23 +3,9 @@ import argparse
 import os
 import time
 
-import numpy as np
-
 from .config import DEFAULT_MAX_NODES
-from .jit import NUMBA
-from .kernels import astar_nb, is_solvable_nb, simulate_nb
 from .pipeline import process_file
 from .report import write_summary
-
-
-def warm_up():
-    """Компиляция ядра numba на крошечном примере (не учитывается во времени тестов)."""
-    t0 = time.perf_counter()
-    b = np.array([1, 2, 0, 3], np.int64)
-    is_solvable_nb(b, 2, 2)
-    simulate_nb(b, 2, 2, np.array([3], np.int64), np.array([2], np.int64))
-    astar_nb(b, 2, 2, np.array([1, 1, 1, 1], np.int64), 1000)
-    return time.perf_counter() - t0
 
 
 def collect_inputs(path):
@@ -43,7 +29,6 @@ def main(argv=None):
     outdir = args.outdir or default_out
     os.makedirs(outdir, exist_ok=True)
 
-    compile_time = warm_up() if NUMBA else 0.0
     results, t_all = [], time.perf_counter()
     for path in files:
         res = process_file(path, args.max_nodes)
@@ -53,5 +38,5 @@ def main(argv=None):
         results.append(res)
         print(f"{res.test}: {res.result}" + (f" ({res.detail})" if res.detail else ""))
     summary = os.path.join(outdir, "summary.txt")
-    write_summary(summary, results, time.perf_counter() - t_all, compile_time)
+    write_summary(summary, results, time.perf_counter() - t_all)
     print(f"\nИтоговый файл: {summary}")

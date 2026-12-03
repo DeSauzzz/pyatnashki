@@ -2,7 +2,7 @@
 
 Запуск из корня проекта: python tools/verify_optimality.py [число позиций на размер]
 Проверяется: критерий разрешимости, корректность ходов, достижение конечного
-расположения, минимальность стоимости и (при равной стоимости) числа ходов."""
+расположения, минимальность числа ходов и (при равном числе ходов) стоимости."""
 import heapq
 import os
 import random
@@ -15,18 +15,18 @@ from pyatnashki.solver import check_order, cost_of, is_solvable, solve_optimal  
 
 
 def brute_force(N, M, board, cost):
-    """(стоимость, число ходов) оптимального решения или None."""
+    """(число ходов, стоимость) оптимального решения или None."""
     n = N * M
     goal = tuple(list(range(1, n)) + [0])
     start = tuple(board)
     dist = {start: (0, 0)}
     pq = [(0, 0, start)]
     while pq:
-        c, m, s = heapq.heappop(pq)
-        if dist[s] < (c, m):
+        m, c, s = heapq.heappop(pq)
+        if dist[s] < (m, c):
             continue
         if s == goal:
-            return c, m
+            return m, c
         b = s.index(0)
         r, cc = divmod(b, M)
         for j, d, ok in ((b - M, 1, r > 0), (b + M, 0, r < N - 1), (b - 1, 3, cc > 0), (b + 1, 2, cc < M - 1)):
@@ -35,7 +35,7 @@ def brute_force(N, M, board, cost):
             t = list(s)
             t[b], t[j] = t[j], 0
             t = tuple(t)
-            nd = (c + cost[d], m + 1)
+            nd = (m + 1, c + cost[d])
             if t not in dist or nd < dist[t]:
                 dist[t] = nd
                 heapq.heappush(pq, (nd[0], nd[1], t))
@@ -65,7 +65,7 @@ def main():
             code, moves, _ = solve_optimal(prob, 10 ** 7)
             prob.order = moves
             chk = check_order(prob)
-            got = (cost_of(cost, chk.counts), len(moves))
+            got = (len(moves), cost_of(cost, chk.counts))
             if code != 0 or chk.code != 0 or chk.final != list(range(1, N * M)) + [0] or got != ref:
                 errors += 1
                 print("РАСХОЖДЕНИЕ:", N, M, board, cost, "перебор", ref, "A*", got)

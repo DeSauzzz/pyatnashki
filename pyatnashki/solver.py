@@ -1,14 +1,10 @@
-"""Python-обёртки над вычислительным ядром: разрешимость, проверка ORDER, оптимальное решение."""
+"""Проверка разрешимости и ORDER, поиск решения и расчёт стоимости."""
 from dataclasses import dataclass
 from typing import List
 
-import numpy as np
-
-from .config import BIG, MAX_CELLS, TILE_SCORE
-from .kernels import astar_nb, is_solvable_nb, simulate_nb
+from .config import TILE_SCORE
 from .model import Move, Problem
-
-SOLVED, NODE_LIMIT, NOT_FOUND, TOO_LARGE = 0, 1, 2, 3
+from .search import DIRECTIONS, NODE_LIMIT, NOT_FOUND, SOLVED, shortest_path
 
 
 @dataclass
@@ -21,21 +17,56 @@ class Stats:
 
 @dataclass
 class CheckResult:
-    code: int               # 0 - корректно; 1, 2, 3 - см. kernels.simulation
+    code: int               # 0 — корректно, 1 — нет фишки, 2 — выход за поле, 3 — клетка занята
     bad_move: int           # номер ошибочного хода с 0 (или -1)
     counts: List[int]
     final: List[int]
 
 
 def is_solvable(prob: Problem) -> bool:
-    return bool(is_solvable_nb(np.array(prob.board, np.int64), prob.N, prob.M))
+    board = prob.board
+    if prob.N == 1 or prob.M == 1:
+        return all(tile == i for i, tile in enumerate(filter(None, board), 1))
+
+    # При ходе меняются и чётность перестановки, и цвет пустой клетки.
+    n = prob.cells
+    seen = bytearray(n)
+    parity = n
+    for i in range(n):
+        if not seen[i]:
+            parity -= 1
+            cell = i
+            while not seen[cell]:
+                seen[cell] = 1
+                cell = board[cell] - 1 if board[cell] else n - 1
+    row, col = divmod(board.index(0), prob.M)
+    distance = (prob.N - 1 - row) + (prob.M - 1 - col)
+    return parity % 2 == distance % 2
 
 
 def check_order(prob: Problem) -> CheckResult:
-    tiles = np.array([t for t, _ in prob.order], np.int64)
-    dirs = np.array([d for _, d in prob.order], np.int64)
-    code, k, counts, final = simulate_nb(np.array(prob.board, np.int64), prob.N, prob.M, tiles, dirs)
-    return CheckResult(int(code), int(k), counts.tolist(), final.tolist())
+    board = prob.board.copy()
+    positions = [0] * prob.cells
+    for i, tile in enumerate(board):
+        positions[tile] = i
+    blank = positions[0]
+    counts = [0] * 4
+    for k, (tile, direction) in enumerate(prob.order):
+        if not 1 <= tile < prob.cells:
+            return CheckResult(1, k, counts, board)
+        pos = positions[tile]
+        row, col = divmod(pos, prob.M)
+        dr, dc = DIRECTIONS[direction]
+        row, col = row + dr, col + dc
+        if not (0 <= row < prob.N and 0 <= col < prob.M):
+            return CheckResult(2, k, counts, board)
+        if row * prob.M + col != blank:
+            return CheckResult(3, k, counts, board)
+        board[blank], board[pos] = tile, 0
+        positions[tile] = blank
+        blank = pos
+        counts[direction] += 1
+    return CheckResult(0, -1, counts, board)
 
 
 def placed_tiles(board: List[int]) -> int:
@@ -57,10 +88,7 @@ def move_stats(prob: Problem, moves: List[Move]) -> Stats:
 
 
 def solve_optimal(prob: Problem, max_nodes: int):
-    """Оптимальное решение: (код, ходы, раскрыто узлов).
-    Минимизируется стоимость, при равной стоимости - число ходов."""
-    if prob.cells > MAX_CELLS:
-        return TOO_LARGE, [], 0
-    W = np.array([c * BIG + 1 for c in prob.cost], np.int64)
-    code, pt, pd, expanded = astar_nb(np.array(prob.board, np.int64), prob.N, prob.M, W, max_nodes)
-    return int(code), list(zip(pt.tolist(), pd.tolist())), int(expanded)
+    """Возвращает (код, ходы, раскрытые узлы)."""
+    if not is_solvable(prob):
+        return NOT_FOUND, [], 0
+    return shortest_path(prob.board, prob.N, prob.M, prob.cost, max_nodes)
