@@ -1,9 +1,11 @@
 """Специализации общего A* для полей, упакованных в машинные слова."""
+from functools import lru_cache
+
 import numpy as np
 from numba import njit, types
 from numba.extending import overload, register_jitable
 
-from .search import _line_detours, _search, _slide, _tile_at
+from .search import _estimate_line, _line_detours, _search, _slide, _tile_at
 
 # В каждом 64-битном слове помещается 12 пятибитных номеров фишек.
 CELLS_PER_WORD = 12
@@ -41,8 +43,48 @@ def _slide_overload(state, tile, origin, dest, width):
     return _slide
 
 
+@overload(_estimate_line, inline="always")
+def _estimate_line_overload(state, rows, cols, width, mask, axis, line, table):
+    if isinstance(table, types.NoneType):
+        return _estimate_line
+
+    def lookup(state, rows, cols, width, mask, axis, line, table):
+        # Ключ содержит четыре номера фишек. В значении по два бита на линию.
+        if axis == 0:
+            row_key = (state >> (16 * line)) & 0xFFFF
+            return (table[0, row_key] >> (2 * line)) & 3
+        column = state >> (4 * line)
+        col_key = ((column & 0x000F) | ((column >> 12) & 0x00F0)
+                   | ((column >> 24) & 0x0F00) | ((column >> 36) & 0xF000))
+        return (table[1, col_key] >> (2 * line)) & 3
+
+    return lookup
+
+
 register_jitable(_line_detours)
 _search_jit = njit(cache=True)(_search)
+_table_line_detours = njit(inline="always")(_line_detours)
+
+
+@lru_cache(maxsize=1)
+@njit(cache=True)
+def _conflict_table_4x4():
+    """Число необходимых выходов из линии для каждого 16-битного ключа."""
+    table = np.empty((2, 1 << 16), dtype=np.uint8)
+    mask = np.uint64(15)
+    for key in range(1 << 16):
+        row = np.uint64(key)
+        column = ((row & 0x000F) | ((row & 0x00F0) << 12)
+                  | ((row & 0x0F00) << 24) | ((row & 0xF000) << 36))
+        row_detours = col_detours = 0
+        for line in range(4):
+            row_state = row << (16 * line)
+            col_state = column << (4 * line)
+            row_detours |= _table_line_detours(row_state, 4, 4, 4, mask, 0, line) << (2 * line)
+            col_detours |= _table_line_detours(col_state, 4, 4, 4, mask, 1, line) << (2 * line)
+        table[0, key] = row_detours
+        table[1, key] = col_detours
+    return table
 
 
 def _pack(tiles, width):
@@ -57,4 +99,5 @@ def search_compiled(board, blank, rows, cols, costs, max_nodes):
         width = 5
         state = (_pack(board[:CELLS_PER_WORD], width), _pack(board[CELLS_PER_WORD:], width))
     mask = np.uint64((1 << width) - 1)
-    return _search_jit(state, blank, rows, cols, costs, max_nodes, width, mask)
+    table = _conflict_table_4x4() if rows == cols == 4 else None
+    return _search_jit(state, blank, rows, cols, costs, max_nodes, width, mask, table)

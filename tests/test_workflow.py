@@ -84,3 +84,13 @@ class PuzzleWorkflowTests(TestCase):
         checked = check_order(problem)
         self.assertEqual(checked.final, [1, 2, 3, 4, 5, 0])
         self.assertEqual(cost_of(problem.cost, checked.counts), 2 * 10**20)
+
+    def test_compiled_search_with_line_conflict_table(self):
+        text = ("DATA\nSIZE 4 4\n1 3 = 4\n5 2 12 14\n9 6 15 7\n13 11 8 10\n/\n")
+        problem = parse_text(text)
+        code, problem.order, _ = solve_optimal(problem, 1000)
+        self.assertEqual(code, SOLVED)
+        self.assertEqual(len(problem.order), 24)
+        checked = check_order(problem)
+        self.assertEqual(checked.code, 0)
+        self.assertEqual(checked.final, list(range(1, 16)) + [0])

@@ -37,6 +37,10 @@ def _line_detours(state, rows, cols, width, mask, axis, line):
     return detours
 
 
+def _estimate_line(state, rows, cols, width, mask, axis, line, table):
+    return _line_detours(state, rows, cols, width, mask, axis, line)
+
+
 def shortest_path(board, rows, cols, costs, max_nodes):
     """Ищет кратчайший путь на поле, для которого уже проверена разрешимость."""
     n = len(board)
@@ -67,7 +71,7 @@ def shortest_path(board, rows, cols, costs, max_nodes):
     return _search(start, blank, rows, cols, tuple(costs), max_nodes, width, (1 << width) - 1)
 
 
-def _search(start, blank, rows, cols, costs, max_nodes, width, mask):
+def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None):
     n = rows * cols
     coordinates = [divmod(i, cols) for i in range(n)]
     neighbors = [
@@ -88,7 +92,7 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask):
     pair_costs = (costs[0] + costs[1], costs[2] + costs[3])
     for axis, count in enumerate((rows, cols)):
         for index in range(count):
-            detours = _line_detours(start, rows, cols, width, mask, axis, index)
+            detours = _estimate_line(start, rows, cols, width, mask, axis, index, table)
             initial_steps += 2 * detours
             initial_cost += pair_costs[axis] * detours
 
@@ -140,8 +144,8 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask):
             # целевой линии сдвинутой фишки.
             if target == before or target == after:
                 extra += (
-                    _line_detours(successor, rows, cols, width, mask, axis, target)
-                    - _line_detours(state, rows, cols, width, mask, axis, target)
+                    _estimate_line(successor, rows, cols, width, mask, axis, target, table)
+                    - _estimate_line(state, rows, cols, width, mask, axis, target, table)
                 )
             best[successor] = (next_depth, next_cost, blank, direction)
             heappush(queue, (f_steps + 2 * extra, f_cost + pair_costs[axis] * extra,
