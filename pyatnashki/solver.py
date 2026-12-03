@@ -87,8 +87,9 @@ def move_stats(prob: Problem, moves: List[Move]) -> Stats:
     return Stats(counts, total, prob.tiles, TILE_SCORE * prob.tiles - total)
 
 
-def solve_optimal(prob: Problem, max_nodes: int):
+def solve_optimal(prob: Problem, max_nodes: int, *, ida_workers=1):
     """Возвращает (код, ходы, раскрытые узлы)."""
     if not is_solvable(prob):
         return NOT_FOUND, [], 0
-    return shortest_path(prob.board, prob.N, prob.M, prob.cost, max_nodes)
+    return shortest_path(prob.board, prob.N, prob.M, prob.cost, max_nodes,
+                         ida_workers=ida_workers)

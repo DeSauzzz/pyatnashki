@@ -23,7 +23,16 @@ def main(argv=None):
     ap.add_argument("input", help="файл теста или папка с тестами (*.txt)")
     ap.add_argument("-o", "--outdir", help="папка результатов (по умолчанию results рядом с входом)")
     ap.add_argument("--max-nodes", type=int, default=DEFAULT_MAX_NODES)
+    ap.add_argument("--ida-workers", type=int, default=1,
+                    help="число потоков IDA* для сложных полей 4 × 4 (по умолчанию 1)")
     args = ap.parse_args(argv)
+    if args.ida_workers < 1:
+        ap.error("--ida-workers должен быть положительным числом")
+    if args.ida_workers > 1:
+        from numba import config
+
+        if args.ida_workers > config.NUMBA_NUM_THREADS:
+            ap.error(f"--ida-workers не может превышать {config.NUMBA_NUM_THREADS}")
 
     files, default_out = collect_inputs(args.input)
     outdir = args.outdir or default_out
@@ -31,7 +40,7 @@ def main(argv=None):
 
     results, t_all = [], time.perf_counter()
     for path in files:
-        res = process_file(path, args.max_nodes)
+        res = process_file(path, args.max_nodes, ida_workers=args.ida_workers)
         name = os.path.splitext(os.path.basename(path))[0] + "_result.txt"
         with open(os.path.join(outdir, name), "w", encoding="utf-8") as f:
             f.write(res.text)

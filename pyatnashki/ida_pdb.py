@@ -78,6 +78,22 @@ def _prepare():
     return tuple(tables), neighbors, groups, shifts
 
 
+@njit(inline="always")
+def _project_move(state, blank, dest, keys, new_keys, tables, groups, shifts):
+    tile = (state >> (4 * dest)) & np.uint64(15)
+    group = groups[tile]
+    delta = blank ^ dest
+    h = 0
+    for p in range(4):
+        key = keys[p] ^ delta
+        if p == group:
+            key ^= delta << int(shifts[tile])
+        new_keys[p] = key
+        h += int(tables[p][key])
+    successor = state ^ ((tile << (4 * dest)) | (tile << (4 * blank)))
+    return successor, tile, h
+
+
 @njit(cache=True)
 def _ida(start, start_blank, start_keys, tables, neighbors, groups, shifts, max_nodes):
     states = np.empty(MAX_DEPTH + 1, dtype=np.uint64)
@@ -115,21 +131,13 @@ def _ida(start, start_blank, start_keys, tables, neighbors, groups, shifts, max_
             if dest < 0 or (depth and dest == blanks[depth - 1]):
                 continue
 
-            state = states[depth]
-            tile = (state >> (4 * dest)) & np.uint64(15)
-            moved_group = groups[tile]
-            delta = blank ^ dest
-            h = 0
-            for group in range(4):
-                key = keys[depth, group] ^ delta
-                if group == moved_group:
-                    key ^= delta << int(shifts[tile])
-                keys[depth + 1, group] = key
-                h += int(tables[group][key])
+            successor, tile, h = _project_move(
+                states[depth], blank, dest, keys[depth], keys[depth + 1],
+                tables, groups, shifts,
+            )
             if depth + 1 + h > bound:
                 continue
 
-            successor = state ^ ((tile << (4 * dest)) | (tile << (4 * blank)))
             tiles[depth], directions[depth] = tile, direction
             if successor == GOAL:
                 return SOLVED, tiles[:depth + 1], directions[:depth + 1], expanded
@@ -144,27 +152,37 @@ def _ida(start, start_blank, start_keys, tables, neighbors, groups, shifts, max_
     return NODE_LIMIT if expanded >= max_nodes else NOT_FOUND, tiles[:0], directions[:0], expanded
 
 
-def search_ida(board, blank, max_nodes):
-    tables, neighbors, groups, shifts = _prepare()
+def _pack_start(board, blank, groups, shifts):
     state = np.uint64(sum(tile << (4 * i) for i, tile in enumerate(board)))
     keys = np.full(4, blank, dtype=np.int32)
     for i, tile in enumerate(board):
         if tile:
             keys[groups[tile]] |= i << int(shifts[tile])
+    return state, keys
+
+
+def search_ida(board, blank, max_nodes):
+    tables, neighbors, groups, shifts = _prepare()
+    state, keys = _pack_start(board, blank, groups, shifts)
     code, tiles, directions, expanded = _ida(
         state, blank, keys, tables, neighbors, groups, shifts, max_nodes
     )
     return code, list(zip(tiles.tolist(), directions.tolist())), expanded
 
 
-def search_hybrid(board, blank, costs, max_nodes):
+def search_hybrid(board, blank, costs, max_nodes, *, ida_workers=1):
     """Завершает лёгкие задачи через A*, тяжёлые передаёт в IDA*."""
     probe_limit = min(max_nodes, ASTAR_PROBE_STATES)
     code, moves, expanded = search_compiled(board, blank, 4, 4, costs, probe_limit)
     if code != NODE_LIMIT or probe_limit == max_nodes:
         return code, moves, expanded
 
-    code, moves, ida_expanded = search_ida(board, blank, max_nodes)
+    if ida_workers > 1:
+        from .ida_parallel import search_parallel
+
+        code, moves, ida_expanded = search_parallel(board, blank, max_nodes, ida_workers)
+    else:
+        code, moves, ida_expanded = search_ida(board, blank, max_nodes)
     expanded += ida_expanded
     if code == SOLVED:
         return code, moves, expanded

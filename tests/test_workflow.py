@@ -134,3 +134,24 @@ class PuzzleWorkflowTests(TestCase):
             code, problem.order, _ = solve_optimal(problem, 1000)
         self.assertEqual((code, len(problem.order)), (SOLVED, 24))
         self.assertEqual(cost_of(problem.cost, check_order(problem).counts), 87)
+
+    def test_parallel_ida_keeps_optimal_length_and_node_limit(self):
+        from numba import config, get_num_threads
+        from pyatnashki.ida_parallel import search_parallel
+
+        if config.NUMBA_NUM_THREADS < 2:
+            self.skipTest("Для проверки нужны два потока Numba")
+        problem = parse_text(
+            "DATA\nSIZE 4 4\n6 10 4 13\n2 8 1 15\n3 12 = 9\n14 7 5 11\n/\n"
+        )
+        threads_before = get_num_threads()
+        blank = problem.board.index(0)
+        code, _, expanded = search_parallel(problem.board, blank, 100, 2)
+        self.assertEqual(code, NODE_LIMIT)
+        self.assertLessEqual(expanded, 100)
+        code, problem.order, _ = solve_optimal(problem, 500_000, ida_workers=2)
+        self.assertEqual((code, len(problem.order)), (SOLVED, 52))
+        checked = check_order(problem)
+        self.assertEqual(checked.code, 0)
+        self.assertEqual(checked.final, list(range(1, 16)) + [0])
+        self.assertEqual(get_num_threads(), threads_before)

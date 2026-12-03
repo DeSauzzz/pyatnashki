@@ -41,7 +41,7 @@ def _estimate_line(state, rows, cols, width, mask, axis, line, table):
     return _line_detours(state, rows, cols, width, mask, axis, line)
 
 
-def shortest_path(board, rows, cols, costs, max_nodes):
+def shortest_path(board, rows, cols, costs, max_nodes, *, ida_workers=1):
     """Ищет кратчайший путь на поле, для которого уже проверена разрешимость."""
     n = len(board)
     blank = board.index(0)
@@ -67,7 +67,7 @@ def shortest_path(board, rows, cols, costs, max_nodes):
         if rows == cols == 4 and costs[0] + costs[1] == costs[2] + costs[3]:
             from .ida_pdb import search_hybrid
 
-            return search_hybrid(board, blank, tuple(costs), max_nodes)
+            return search_hybrid(board, blank, tuple(costs), max_nodes, ida_workers=ida_workers)
 
         from .search_numba import search_compiled
 
