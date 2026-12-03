@@ -57,10 +57,30 @@ class PuzzleWorkflowTests(TestCase):
 
     def test_search_above_the_previous_size_limit(self):
         n = 100
-        board = list(range(1, n * n - 1)) + [0, n * n - 1]
+        board = list(range(1, n * n - 2)) + [0, n * n - 2, n * n - 1]
         rows = [" ".join(str(tile) if tile else "=" for tile in board[i:i + n])
                 for i in range(0, len(board), n)]
         text = "\n".join(["DATA", "SIZE 100 100", *rows, "/", "COST", "0 0 100000000000000000000 0 /"])
         result = self.process(text)
-        self.assertEqual((result.moves, result.P, result.cost), (1, 9999, 10**20))
-        self.assertIn("9999 L\n/\n", result.text)
+        self.assertEqual((result.moves, result.P, result.cost), (2, 9999, 2 * 10**20))
+        self.assertIn("9998 L\n9999 L\n/\n", result.text)
+
+    def test_compiled_search_moves_across_packed_words(self):
+        problem = parse_text(
+            "DATA\nSIZE 4 6\n1 2 3 4 5 6\n7 8 9 10 = 11\n"
+            "13 14 15 16 17 12\n19 20 21 22 23 18\n/\n"
+        )
+        code, problem.order, _ = solve_optimal(problem, 100)
+        self.assertEqual(code, SOLVED)
+        self.assertEqual(problem.order, [(11, 2), (12, 0), (18, 0)])
+        self.assertEqual(check_order(problem).final, list(range(1, 24)) + [0])
+
+    def test_large_cost_on_small_board_preserves_exact_arithmetic(self):
+        problem = parse_text(
+            "DATA\nSIZE 2 3\n1 2 3\n= 4 5\n/\nCOST\n0 0 100000000000000000000 0 /\n"
+        )
+        code, problem.order, _ = solve_optimal(problem, 100)
+        self.assertEqual(code, SOLVED)
+        checked = check_order(problem)
+        self.assertEqual(checked.final, [1, 2, 3, 4, 5, 0])
+        self.assertEqual(cost_of(problem.cost, checked.counts), 2 * 10**20)
