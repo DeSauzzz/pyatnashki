@@ -94,3 +94,43 @@ class PuzzleWorkflowTests(TestCase):
         checked = check_order(problem)
         self.assertEqual(checked.code, 0)
         self.assertEqual(checked.final, list(range(1, 16)) + [0])
+
+    def test_ida_pdb_finds_an_optimal_path(self):
+        from pyatnashki.ida_pdb import search_ida
+
+        problem = parse_text(
+            "DATA\nSIZE 4 4\n1 3 = 4\n5 2 12 14\n9 6 15 7\n13 11 8 10\n/\n"
+        )
+        code, problem.order, _ = search_ida(problem.board, problem.board.index(0), 1000)
+        self.assertEqual(code, SOLVED)
+        self.assertEqual(len(problem.order), 24)
+        checked = check_order(problem)
+        self.assertEqual(checked.code, 0)
+        self.assertEqual(checked.final, list(range(1, 16)) + [0])
+
+    def test_hard_4x4_uses_ida_with_equal_axis_pair_costs(self):
+        from pyatnashki import ida_pdb
+
+        problem = parse_text(
+            "DATA\nSIZE 4 4\n6 10 4 13\n2 8 1 15\n3 12 = 9\n14 7 5 11\n/\n"
+            "COST\n7 0 4 3 /\n"
+        )
+        with patch.object(ida_pdb, "search_ida", wraps=ida_pdb.search_ida) as ida:
+            code, problem.order, _ = solve_optimal(problem, 500_000)
+        ida.assert_called_once()
+        self.assertEqual(code, SOLVED)
+        self.assertEqual(len(problem.order), 52)
+        checked = check_order(problem)
+        self.assertEqual(checked.code, 0)
+        self.assertEqual(checked.final, list(range(1, 16)) + [0])
+        self.assertEqual(cost_of(problem.cost, checked.counts), 186)
+
+    def test_4x4_keeps_cost_tie_break_when_pair_costs_differ(self):
+        problem = parse_text(
+            "DATA\nSIZE 4 4\n1 3 = 4\n5 2 12 14\n9 6 15 7\n13 11 8 10\n/\n"
+            "COST\n7 0 2 4 /\n"
+        )
+        with patch("pyatnashki.ida_pdb.search_ida", side_effect=AssertionError):
+            code, problem.order, _ = solve_optimal(problem, 1000)
+        self.assertEqual((code, len(problem.order)), (SOLVED, 24))
+        self.assertEqual(cost_of(problem.cost, check_order(problem).counts), 87)

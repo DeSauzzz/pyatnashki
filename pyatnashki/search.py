@@ -61,6 +61,14 @@ def shortest_path(board, rows, cols, costs, max_nodes):
     # Промежуточная стоимость включает путь и оценку оставшихся ходов.
     cost_bound = (max(1, max_nodes) + n * (rows + cols + 4)) * max(costs)
     if n <= 24 and 0 <= max_nodes <= maxsize and cost_bound <= maxsize:
+        # При фиксированной длине пути и конечном положении пустой клетки
+        # разность ходов каждой противоположной пары фиксирована. Если
+        # суммы цен обеих пар равны, цена всех кратчайших путей одинакова.
+        if rows == cols == 4 and costs[0] + costs[1] == costs[2] + costs[3]:
+            from .ida_pdb import search_hybrid
+
+            return search_hybrid(board, blank, tuple(costs), max_nodes)
+
         from .search_numba import search_compiled
 
         return search_compiled(board, blank, rows, cols, tuple(costs), max_nodes)
