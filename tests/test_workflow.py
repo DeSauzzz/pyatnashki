@@ -155,3 +155,18 @@ class PuzzleWorkflowTests(TestCase):
         self.assertEqual(checked.code, 0)
         self.assertEqual(checked.final, list(range(1, 16)) + [0])
         self.assertEqual(get_num_threads(), threads_before)
+
+    def test_pdb_disk_cache_detects_truncation_and_corruption(self):
+        import numpy as np
+        from pyatnashki.pdb_cache import read_table, write_table
+
+        table = np.array([0, 2, 255, 4], dtype=np.uint8)
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cache" / "table.bin"
+            write_table(path, table)
+            self.assertEqual(read_table(path, table.size).tolist(), table.tolist())
+            intact = path.read_bytes()
+            path.write_bytes(intact[:-1])
+            self.assertIsNone(read_table(path, table.size))
+            path.write_bytes(intact[:-1] + b"\x05")
+            self.assertIsNone(read_table(path, table.size))

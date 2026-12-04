@@ -2,7 +2,8 @@
 import numpy as np
 from numba import get_num_threads, njit, prange, set_num_threads
 
-from .ida_pdb import GOAL, MAX_DEPTH, _pack_start, _prepare, _project_move, search_ida
+from .ida_pdb import (GOAL, MAX_DEPTH, PROJECTION_SIZE, _estimate, _pack_start,
+                      _prepare, _project_move, search_ida)
 from .search import NODE_LIMIT, NOT_FOUND, SOLVED
 
 SPLIT = 4
@@ -14,7 +15,7 @@ BATCH_SIZE = 8
 @njit(cache=True, nogil=True)
 def _scan(state, blank, previous, start_keys, tables, neighbors, groups, shifts, bound, budget):
     states = np.empty(MAX_DEPTH + 1, np.uint64)
-    keys = np.empty((MAX_DEPTH + 1, 4), np.int32)
+    keys = np.empty((MAX_DEPTH + 1, PROJECTION_SIZE), np.int32)
     blanks = np.empty(MAX_DEPTH + 1, np.int8)
     next_direction = np.empty(MAX_DEPTH + 1, np.int8)
     moves = np.empty((MAX_DEPTH, 2), np.int8)
@@ -24,8 +25,8 @@ def _scan(state, blank, previous, start_keys, tables, neighbors, groups, shifts,
         return NODE_LIMIT, moves[:0], 0
     depth, expanded = 0, 1
     states[0], blanks[0], next_direction[0] = state, blank, 0
-    for group in range(4):
-        keys[0, group] = start_keys[group]
+    for i in range(PROJECTION_SIZE):
+        keys[0, i] = start_keys[i]
     while depth >= 0:
         direction = next_direction[depth]
         if direction == 4 or depth == bound:
@@ -39,7 +40,7 @@ def _scan(state, blank, previous, start_keys, tables, neighbors, groups, shifts,
             continue
         successor, tile, h = _project_move(
             states[depth], blank, dest, keys[depth], keys[depth + 1],
-            tables, groups, shifts,
+            tables, groups, shifts, bound - depth - 1,
         )
         if depth + 1 + h > bound:
             continue
@@ -57,7 +58,7 @@ def _scan(state, blank, previous, start_keys, tables, neighbors, groups, shifts,
 @njit(cache=True)
 def _frontier(start, blank, start_keys, tables, neighbors, groups, shifts):
     states = np.empty((2, MAX_FRONTIER), np.uint64)
-    keys = np.empty((2, MAX_FRONTIER, 4), np.int32)
+    keys = np.empty((2, MAX_FRONTIER, PROJECTION_SIZE), np.int32)
     blanks = np.empty((2, MAX_FRONTIER), np.int8)
     previous = np.empty((2, MAX_FRONTIER), np.int8)
     prefixes = np.empty((2, MAX_FRONTIER, SPLIT, 2), np.int8)
@@ -65,9 +66,9 @@ def _frontier(start, blank, start_keys, tables, neighbors, groups, shifts):
     inner_estimates = np.empty(MAX_PREFIXES, np.int16)
     a, size, inner_size = 0, 1, 0
     states[a, 0], blanks[a, 0], previous[a, 0] = start, blank, -1
-    for j in range(4):
+    for j in range(PROJECTION_SIZE):
         keys[a, 0, j] = start_keys[j]
-        estimates[a, 0] += int(tables[j][start_keys[j]])
+    estimates[a, 0] = _estimate(start_keys)
     for depth in range(SPLIT):
         b, count = 1 - a, 0
         for i in range(size):
@@ -83,7 +84,7 @@ def _frontier(start, blank, start_keys, tables, neighbors, groups, shifts):
                     continue
                 state, tile, h = _project_move(
                     states[a, i], blank, dest, keys[a, i], keys[b, count],
-                    tables, groups, shifts,
+                    tables, groups, shifts, MAX_DEPTH,
                 )
                 states[b, count], blanks[b, count], previous[b, count] = state, dest, blank
                 estimates[b, count] = max(estimates[a, i], depth + 1 + h)
@@ -137,7 +138,7 @@ def search_parallel(board, blank, max_nodes, workers):
 
 def _solve_parallel(board, blank, max_nodes, workers):
     tables, neighbors, groups, shifts = _prepare()
-    state, start_keys = _pack_start(board, blank, groups, shifts)
+    state, start_keys = _pack_start(board, groups, shifts, tables)
     states, keys, blanks, previous, prefixes, estimates, inner = _frontier(
         state, blank, start_keys, tables, neighbors, groups, shifts
     )
