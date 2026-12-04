@@ -1,18 +1,8 @@
-"""Проверка разрешимости и ORDER, поиск решения и расчёт стоимости."""
-from dataclasses import dataclass
+"""Проверка разрешимости и поиск решения."""
 from typing import List
 
-from .config import TILE_SCORE
-from .model import Move, Problem
+from .model import Problem
 from .search import NODE_LIMIT, NOT_FOUND, SOLVED, shortest_path
-
-
-@dataclass
-class Stats:
-    counts: List[int]       # число ходов по направлениям U D L R
-    cost: int
-    P: int
-    F: int
 
 
 def is_solvable(prob: Problem) -> bool:
@@ -42,22 +32,8 @@ def check_order(prob: Problem):
     return validate_order(prob)
 
 
-def placed_tiles(board: List[int]) -> int:
-    """P - число фишек на своих местах."""
-    return sum(1 for i, v in enumerate(board) if v == i + 1)
-
-
 def cost_of(cost: List[int], counts: List[int]) -> int:
     return sum(c * k for c, k in zip(cost, counts))
-
-
-def move_stats(prob: Problem, moves: List[Move]) -> Stats:
-    """Статистика полного решения (P = N*M - 1)."""
-    counts = [0, 0, 0, 0]
-    for _, d in moves:
-        counts[d] += 1
-    total = cost_of(prob.cost, counts)
-    return Stats(counts, total, prob.tiles, TILE_SCORE * prob.tiles - total)
 
 
 def solve_optimal(prob: Problem, max_nodes: int, *, ida_workers=1):

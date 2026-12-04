@@ -7,6 +7,7 @@ from .config import TILE_SCORE
 from .model import Move, Problem
 from .parsing import FormatError, parse_file
 from .search import DIRECTIONS
+from .solver import cost_of
 
 
 @dataclass
@@ -18,29 +19,23 @@ class CheckResult:
     cost: int
     P: int
     F: int
-    max_F: int
 
 
 def validate_order(prob: Problem, order: list[Move] | None = None) -> CheckResult:
-    """Возвращает статистику допустимого префикса, включая начальное поле."""
+    """Проверяет допустимый префикс и рассчитывает его итоговое F."""
     if order is None:
         order = prob.order
     if order is None:
         raise ValueError("отсутствует блок ORDER")
 
-    board = prob.board.copy()
     cols, cells = prob.M, prob.cells
     offsets = tuple(dr * cols + dc for dr, dc in DIRECTIONS)
-    costs = prob.cost
     positions = [0] * cells
-    placed = 0
-    for i, tile in enumerate(board):
+    for i, tile in enumerate(prob.board):
         positions[tile] = i
-        placed += tile == i + 1
 
     blank = positions[0]
     counts = [0] * 4
-    score = max_score = TILE_SCORE * placed
     code, bad_move = 0, -1
     for k, (tile, direction) in enumerate(order):
         if not 1 <= tile < cells:
@@ -51,28 +46,22 @@ def validate_order(prob: Problem, order: list[Move] | None = None) -> CheckResul
             pos = positions[tile]
             target = pos + offsets[direction]
             crosses_row = direction >= 2 and target // cols != pos // cols
-            if not 0 <= target < cells or crosses_row:
-                code = 2
-            elif target != blank:
-                code = 3
-        if code:
-            bad_move = k
-            break
+            if target == blank and not crosses_row:
+                positions[tile], blank = blank, pos
+                counts[direction] += 1
+                continue
+            code = 2 if crosses_row or not 0 <= target < cells else 3
+        bad_move = k
+        break
 
-        # Только перемещённая фишка меняет число фишек на своих местах.
-        goal = tile - 1
-        change = (goal == blank) - (goal == pos)
-        placed += change
-        score += TILE_SCORE * change - costs[direction]
-        if score > max_score:
-            max_score = score
-        board[blank], board[pos] = tile, 0
-        positions[tile] = blank
-        blank = pos
-        counts[direction] += 1
-
-    return CheckResult(code, bad_move, counts, board,
-                       TILE_SCORE * placed - score, placed, score, max_score)
+    positions[0] = blank
+    final = [0] * cells
+    placed = 0
+    for tile, pos in enumerate(positions):
+        final[pos] = tile
+        placed += tile == pos + 1
+    total = cost_of(prob.cost, counts)
+    return CheckResult(code, bad_move, counts, final, total, placed, TILE_SCORE * placed - total)
 
 
 def main(argv=None) -> int:
@@ -102,7 +91,6 @@ def main(argv=None) -> int:
     print(line)
     print(f"Стоимость выполненных ходов = {result.cost}")
     print(f"F после выполненных ходов = {result.F}")
-    print(output.max_score(result.max_F))
     return int(result.code != 0 or result.P != problem.tiles)
 
 

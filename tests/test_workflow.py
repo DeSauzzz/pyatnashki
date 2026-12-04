@@ -171,7 +171,7 @@ class PuzzleWorkflowTests(TestCase):
             path.write_bytes(intact[:-1] + b"\x05")
             self.assertIsNone(read_table(path, table.size))
 
-    def test_validator_scores_every_legal_prefix_without_mutating_input(self):
+    def test_validator_scores_legal_prefix_without_mutating_input(self):
         from pyatnashki.validator import validate_order
 
         problem = parse_text("DATA\nSIZE 2 2\n1 2\n= 3\n/\nCOST\n1 1 2 3 /\nORDER\n3 L\n3 R\n2 D\n/\n")
@@ -179,7 +179,7 @@ class PuzzleWorkflowTests(TestCase):
         result = validate_order(problem)
         self.assertEqual(problem.board, start)
         self.assertEqual((result.code, result.bad_move), (3, 2))
-        self.assertEqual((result.cost, result.P, result.F, result.max_F), (5, 2, 195, 298))
+        self.assertEqual((result.cost, result.P, result.F), (5, 2, 195))
         self.assertEqual(result.final, start)
         self.assertEqual(result.counts, [0, 0, 1, 1])
 
@@ -187,7 +187,7 @@ class PuzzleWorkflowTests(TestCase):
         text = "DATA\nSIZE 2 2\n1 2\n= 3\n/\nCOST\n1 1 150 1 /\n"
         result = self.process(text)
         self.assertEqual((result.result, result.cost, result.F), ("решено", 150, 150))
-        self.assertIn("-- Максимум F = 200", result.text)
+        self.assertIn("стоимость 150, P = 3, F = 150", result.text)
         for moves in ([], [(3, 3)]):
             with self.subTest(moves=moves), patch("pyatnashki.pipeline.solve_optimal",
                                                  return_value=(SOLVED, moves, 1)):
@@ -200,7 +200,7 @@ class PuzzleWorkflowTests(TestCase):
 
         problem = parse_text("DATA\nSIZE 2 2\n1 2\n3 =\n/\nORDER\n/\n")
         result = validate_order(problem)
-        self.assertEqual((result.code, result.cost, result.P, result.F, result.max_F), (0, 0, 3, 300, 300))
+        self.assertEqual((result.code, result.cost, result.P, result.F), (0, 0, 3, 300))
 
     def test_validator_rejects_horizontal_wrap_and_unknown_direction(self):
         from pyatnashki.validator import validate_order

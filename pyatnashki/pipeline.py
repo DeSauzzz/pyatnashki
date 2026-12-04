@@ -24,7 +24,7 @@ def _check_mode(prob, res):
         else:
             res.result = "ORDER не собирает поле"
             line = output.check_incomplete(chk.P, prob.tiles, chk.cost, chk.F)
-    res.text = line + "\n" + output.max_score(chk.max_F) + "\n"
+    res.text = line + "\n"
     if not is_solvable(prob):
         res.text += output.no_solution()
         res.detail = " | ".join(filter(None, (res.detail, output.no_solution().strip())))
