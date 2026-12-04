@@ -31,10 +31,12 @@ def solution(prob, moves, st):
 
 
 def check_error(k, tile, d, code):
+    direction = DIRS[d] if 0 <= d < len(DIRS) else str(d)
     why = {1: f"фишки {tile} нет на поле",
-           2: f"фишка {tile} при ходе {DIRS[d]} выходит за пределы поля",
-           3: f"клетка в направлении {DIRS[d]} от фишки {tile} не свободна"}[code]
-    return f"ORDER некорректен: ход {k + 1} ({tile} {DIRS[d]}): {why}", why
+           2: f"фишка {tile} при ходе {direction} выходит за пределы поля",
+           3: f"клетка в направлении {direction} от фишки {tile} не свободна",
+           4: f"недопустимое направление {direction}"}[code]
+    return f"ORDER некорректен: ход {k + 1} ({tile} {direction}): {why}", why
 
 
 def check_ok(n_moves, cost, P, F):
