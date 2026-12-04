@@ -1,4 +1,6 @@
 """Разбор входного файла: блоки DATA, COST, ORDER, комментарии «--», окончание блока «/»."""
+from pathlib import Path
+
 from .config import DEFAULT_COST, DIRS, KEYWORDS, MAX_SIDE
 from .model import Problem
 
@@ -9,7 +11,7 @@ class FormatError(Exception):
 
 def read_text(path):
     """Читает файл в UTF-8 (с BOM или без), при неудаче - в cp1251."""
-    raw = open(path, "rb").read()
+    raw = Path(path).read_bytes()
     for enc in ("utf-8-sig", "cp1251"):
         try:
             return raw.decode(enc)
@@ -26,7 +28,7 @@ def split_blocks(text):
     """Разбивает текст на блоки: {ключевое слово: [(номер строки, [токены]), ...]}."""
     blocks, cur, cur_lines, cur_start = {}, None, None, 0
     for lineno, raw in enumerate(text.splitlines(), 1):
-        toks = raw.split("--", 1)[0].split()
+        toks = raw.split("--", 1)[0].replace("/", " / ").split()
         if not toks:
             continue
         if cur is None:
@@ -68,7 +70,7 @@ def parse_data(lines):
     if not (_uint(t[1]) and _uint(t[2])):
         raise FormatError(f"строка {ln}: размеры поля должны быть целыми положительными числами")
     N, M = int(t[1]), int(t[2])
-    if not (1 <= N <= MAX_SIDE and 1 <= M <= MAX_SIDE) or N * M < 2:
+    if not (1 <= N <= MAX_SIDE and 1 <= M <= MAX_SIDE):
         raise FormatError(f"строка {ln}: недопустимый размер поля {N} x {M}")
     rows = lines[1:]
     if len(rows) != N:
@@ -115,7 +117,7 @@ def parse_order(lines):
             raise FormatError(f"строка {ln}: ход должен иметь вид «<номер фишки> <U|D|L|R>»")
         if not _uint(r[0]):
             raise FormatError(f"строка {ln}: номер фишки «{r[0]}» должен быть целым положительным числом")
-        if r[1] not in DIRS:
+        if len(r[1]) != 1 or r[1] not in DIRS:
             raise FormatError(f"строка {ln}: направление «{r[1]}» должно быть одной из букв U, D, L, R")
         order.append((int(r[0]), DIRS.index(r[1])))
     return order

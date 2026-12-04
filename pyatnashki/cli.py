@@ -3,23 +3,9 @@ import argparse
 import os
 import time
 
-import numpy as np
-
 from .config import DEFAULT_MAX_NODES
-from .jit import NUMBA
-from .kernels import astar_nb, is_solvable_nb, simulate_nb
 from .pipeline import process_file
 from .report import write_summary
-
-
-def warm_up():
-    """Компиляция ядра numba на крошечном примере (не учитывается во времени тестов)."""
-    t0 = time.perf_counter()
-    b = np.array([1, 2, 0, 3], np.int64)
-    is_solvable_nb(b, 2, 2)
-    simulate_nb(b, 2, 2, np.array([3], np.int64), np.array([2], np.int64))
-    astar_nb(b, 2, 2, np.array([1, 1, 1, 1], np.int64), 1000)
-    return time.perf_counter() - t0
 
 
 def collect_inputs(path):
@@ -37,21 +23,29 @@ def main(argv=None):
     ap.add_argument("input", help="файл теста или папка с тестами (*.txt)")
     ap.add_argument("-o", "--outdir", help="папка результатов (по умолчанию results рядом с входом)")
     ap.add_argument("--max-nodes", type=int, default=DEFAULT_MAX_NODES)
+    ap.add_argument("--ida-workers", type=int, default=1,
+                    help="число потоков IDA* для сложных полей 4 × 4 (по умолчанию 1)")
     args = ap.parse_args(argv)
+    if args.ida_workers < 1:
+        ap.error("--ida-workers должен быть положительным числом")
+    if args.ida_workers > 1:
+        from numba import config
+
+        if args.ida_workers > config.NUMBA_NUM_THREADS:
+            ap.error(f"--ida-workers не может превышать {config.NUMBA_NUM_THREADS}")
 
     files, default_out = collect_inputs(args.input)
     outdir = args.outdir or default_out
     os.makedirs(outdir, exist_ok=True)
 
-    compile_time = warm_up() if NUMBA else 0.0
     results, t_all = [], time.perf_counter()
     for path in files:
-        res = process_file(path, args.max_nodes)
+        res = process_file(path, args.max_nodes, ida_workers=args.ida_workers)
         name = os.path.splitext(os.path.basename(path))[0] + "_result.txt"
         with open(os.path.join(outdir, name), "w", encoding="utf-8") as f:
             f.write(res.text)
         results.append(res)
         print(f"{res.test}: {res.result}" + (f" ({res.detail})" if res.detail else ""))
     summary = os.path.join(outdir, "summary.txt")
-    write_summary(summary, results, time.perf_counter() - t_all, compile_time)
+    write_summary(summary, results, time.perf_counter() - t_all)
     print(f"\nИтоговый файл: {summary}")

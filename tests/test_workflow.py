@@ -1,0 +1,172 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+from pyatnashki.parsing import FormatError, parse_text
+from pyatnashki.pipeline import process_file
+from pyatnashki.solver import NODE_LIMIT, SOLVED, check_order, cost_of, solve_optimal
+
+
+class PuzzleWorkflowTests(TestCase):
+    def process(self, text, max_nodes=1000):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "input.txt"
+            path.write_text(text, encoding="utf-8")
+            return process_file(path, max_nodes)
+
+    def test_blank_and_block_terminator(self):
+        board = "DATA\nSIZE 1 2\n= 1/ -- конец блока\n"
+        self.assertEqual(parse_text(board).cost, [1, 1, 1, 1])
+        for invalid in (board.replace("=", "0"), board.replace("=", "_"), board.replace("/", "")):
+            with self.subTest(invalid=invalid), self.assertRaises(FormatError):
+                parse_text(invalid)
+        with self.assertRaises(FormatError):
+            parse_text(board + "ORDER\n1 UD\n/\n")
+        result = self.process(board)
+        self.assertEqual((result.moves, result.cost, result.F), (1, 1, 99))
+
+    def test_unsolvable_and_limit_are_distinct(self):
+        unsolvable = self.process("DATA\nSIZE 2 2\n2 1\n3 =\n/\n")
+        self.assertEqual(unsolvable.text, "Решение не существует\n")
+        problem = parse_text("DATA\nSIZE 2 2\n1 2\n= 3\n/\n")
+        self.assertEqual(solve_optimal(problem, 1)[0], NODE_LIMIT)
+
+    def test_order_only_simulates_and_scores_legal_prefix(self):
+        board = "DATA\nSIZE 2 3\n1 2 3\n4 = 5\n/\nORDER\n"
+        with patch("pyatnashki.pipeline.solve_optimal", side_effect=AssertionError):
+            partial = self.process(board + "/\n")
+            complete = self.process(board + "5 L\n/\n")
+            illegal = self.process(board + "5 L\n5 L\n/\n")
+            self.assertEqual((partial.result, partial.F), ("ORDER не собирает поле", 400))
+            self.assertEqual((complete.result, complete.F), ("ORDER корректен", 499))
+            self.assertEqual(illegal.result, "ORDER некорректен")
+            self.assertIn("ход 2", illegal.text)
+            unsolvable = self.process("DATA\nSIZE 2 2\n2 1\n3 =\n/\nORDER\n/\n")
+            self.assertIn("Решение не существует", unsolvable.text)
+            self.assertEqual(unsolvable.moves, 0)
+
+    def test_shorter_solution_wins_over_cheaper_solution(self):
+        problem = parse_text("DATA\nSIZE 3 3\n1 8 2\n= 6 3\n4 7 5\n/\nCOST\n7 7 0 0 /\n")
+        code, problem.order, _ = solve_optimal(problem, 1000)
+        self.assertEqual(code, SOLVED)
+        checked = check_order(problem)
+        self.assertEqual(checked.final, list(range(1, 9)) + [0])
+        # Полный перебор даёт 13 ходов за 35, но кратчайший путь занимает 11.
+        self.assertEqual((len(problem.order), cost_of(problem.cost, checked.counts)), (11, 49))
+
+    def test_search_above_the_previous_size_limit(self):
+        n = 100
+        board = list(range(1, n * n - 2)) + [0, n * n - 2, n * n - 1]
+        rows = [" ".join(str(tile) if tile else "=" for tile in board[i:i + n])
+                for i in range(0, len(board), n)]
+        text = "\n".join(["DATA", "SIZE 100 100", *rows, "/", "COST", "0 0 100000000000000000000 0 /"])
+        result = self.process(text)
+        self.assertEqual((result.moves, result.P, result.cost), (2, 9999, 2 * 10**20))
+        self.assertIn("9998 L\n9999 L\n/\n", result.text)
+
+    def test_compiled_search_moves_across_packed_words(self):
+        problem = parse_text(
+            "DATA\nSIZE 4 6\n1 2 3 4 5 6\n7 8 9 10 = 11\n"
+            "13 14 15 16 17 12\n19 20 21 22 23 18\n/\n"
+        )
+        code, problem.order, _ = solve_optimal(problem, 100)
+        self.assertEqual(code, SOLVED)
+        self.assertEqual(problem.order, [(11, 2), (12, 0), (18, 0)])
+        self.assertEqual(check_order(problem).final, list(range(1, 24)) + [0])
+
+    def test_large_cost_on_small_board_preserves_exact_arithmetic(self):
+        problem = parse_text(
+            "DATA\nSIZE 2 3\n1 2 3\n= 4 5\n/\nCOST\n0 0 100000000000000000000 0 /\n"
+        )
+        code, problem.order, _ = solve_optimal(problem, 100)
+        self.assertEqual(code, SOLVED)
+        checked = check_order(problem)
+        self.assertEqual(checked.final, [1, 2, 3, 4, 5, 0])
+        self.assertEqual(cost_of(problem.cost, checked.counts), 2 * 10**20)
+
+    def test_compiled_search_with_line_conflict_table(self):
+        text = ("DATA\nSIZE 4 4\n1 3 = 4\n5 2 12 14\n9 6 15 7\n13 11 8 10\n/\n")
+        problem = parse_text(text)
+        code, problem.order, _ = solve_optimal(problem, 1000)
+        self.assertEqual(code, SOLVED)
+        self.assertEqual(len(problem.order), 24)
+        checked = check_order(problem)
+        self.assertEqual(checked.code, 0)
+        self.assertEqual(checked.final, list(range(1, 16)) + [0])
+
+    def test_ida_pdb_finds_an_optimal_path(self):
+        from pyatnashki.ida_pdb import search_ida
+
+        problem = parse_text(
+            "DATA\nSIZE 4 4\n1 3 = 4\n5 2 12 14\n9 6 15 7\n13 11 8 10\n/\n"
+        )
+        code, problem.order, _ = search_ida(problem.board, problem.board.index(0), 1000)
+        self.assertEqual(code, SOLVED)
+        self.assertEqual(len(problem.order), 24)
+        checked = check_order(problem)
+        self.assertEqual(checked.code, 0)
+        self.assertEqual(checked.final, list(range(1, 16)) + [0])
+
+    def test_hard_4x4_uses_ida_with_equal_axis_pair_costs(self):
+        from pyatnashki import ida_pdb
+
+        problem = parse_text(
+            "DATA\nSIZE 4 4\n6 10 4 13\n2 8 1 15\n3 12 = 9\n14 7 5 11\n/\n"
+            "COST\n7 0 4 3 /\n"
+        )
+        with patch.object(ida_pdb, "search_ida", wraps=ida_pdb.search_ida) as ida:
+            code, problem.order, _ = solve_optimal(problem, 500_000)
+        ida.assert_called_once()
+        self.assertEqual(code, SOLVED)
+        self.assertEqual(len(problem.order), 52)
+        checked = check_order(problem)
+        self.assertEqual(checked.code, 0)
+        self.assertEqual(checked.final, list(range(1, 16)) + [0])
+        self.assertEqual(cost_of(problem.cost, checked.counts), 186)
+
+    def test_4x4_keeps_cost_tie_break_when_pair_costs_differ(self):
+        problem = parse_text(
+            "DATA\nSIZE 4 4\n1 3 = 4\n5 2 12 14\n9 6 15 7\n13 11 8 10\n/\n"
+            "COST\n7 0 2 4 /\n"
+        )
+        with patch("pyatnashki.ida_pdb.search_ida", side_effect=AssertionError):
+            code, problem.order, _ = solve_optimal(problem, 1000)
+        self.assertEqual((code, len(problem.order)), (SOLVED, 24))
+        self.assertEqual(cost_of(problem.cost, check_order(problem).counts), 87)
+
+    def test_parallel_ida_keeps_optimal_length_and_node_limit(self):
+        from numba import config, get_num_threads
+        from pyatnashki.ida_parallel import search_parallel
+
+        if config.NUMBA_NUM_THREADS < 2:
+            self.skipTest("Для проверки нужны два потока Numba")
+        problem = parse_text(
+            "DATA\nSIZE 4 4\n6 10 4 13\n2 8 1 15\n3 12 = 9\n14 7 5 11\n/\n"
+        )
+        threads_before = get_num_threads()
+        blank = problem.board.index(0)
+        code, _, expanded = search_parallel(problem.board, blank, 100, 2)
+        self.assertEqual(code, NODE_LIMIT)
+        self.assertLessEqual(expanded, 100)
+        code, problem.order, _ = solve_optimal(problem, 500_000, ida_workers=2)
+        self.assertEqual((code, len(problem.order)), (SOLVED, 52))
+        checked = check_order(problem)
+        self.assertEqual(checked.code, 0)
+        self.assertEqual(checked.final, list(range(1, 16)) + [0])
+        self.assertEqual(get_num_threads(), threads_before)
+
+    def test_pdb_disk_cache_detects_truncation_and_corruption(self):
+        import numpy as np
+        from pyatnashki.pdb_cache import read_table, write_table
+
+        table = np.array([0, 2, 255, 4], dtype=np.uint8)
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cache" / "table.bin"
+            write_table(path, table)
+            self.assertEqual(read_table(path, table.size).tolist(), table.tolist())
+            intact = path.read_bytes()
+            path.write_bytes(intact[:-1])
+            self.assertIsNone(read_table(path, table.size))
+            path.write_bytes(intact[:-1] + b"\x05")
+            self.assertIsNone(read_table(path, table.size))
