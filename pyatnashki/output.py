@@ -27,14 +27,21 @@ def solution(prob, moves, st):
     c = st.counts
     out.append(f"-- ходов {len(moves)} (U {c[0]}, D {c[1]}, L {c[2]}, R {c[3]}), "
                f"стоимость {st.cost}, P = {st.P}, F = {st.F}")
+    out.append("-- " + max_score(st.max_F))
     return "\n".join(out) + "\n"
 
 
 def check_error(k, tile, d, code):
+    direction = DIRS[d] if 0 <= d < len(DIRS) else str(d)
     why = {1: f"фишки {tile} нет на поле",
-           2: f"фишка {tile} при ходе {DIRS[d]} выходит за пределы поля",
-           3: f"клетка в направлении {DIRS[d]} от фишки {tile} не свободна"}[code]
-    return f"ORDER некорректен: ход {k + 1} ({tile} {DIRS[d]}): {why}", why
+           2: f"фишка {tile} при ходе {direction} выходит за пределы поля",
+           3: f"клетка в направлении {direction} от фишки {tile} не свободна",
+           4: f"недопустимое направление {direction}"}[code]
+    return f"ORDER некорректен: ход {k + 1} ({tile} {direction}): {why}", why
+
+
+def max_score(value):
+    return f"Максимум F = {value}"
 
 
 def check_ok(n_moves, cost, P, F):

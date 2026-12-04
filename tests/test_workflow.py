@@ -170,3 +170,41 @@ class PuzzleWorkflowTests(TestCase):
             self.assertIsNone(read_table(path, table.size))
             path.write_bytes(intact[:-1] + b"\x05")
             self.assertIsNone(read_table(path, table.size))
+
+    def test_validator_scores_every_legal_prefix_without_mutating_input(self):
+        from pyatnashki.validator import validate_order
+
+        problem = parse_text("DATA\nSIZE 2 2\n1 2\n= 3\n/\nCOST\n1 1 2 3 /\nORDER\n3 L\n3 R\n2 D\n/\n")
+        start = problem.board.copy()
+        result = validate_order(problem)
+        self.assertEqual(problem.board, start)
+        self.assertEqual((result.code, result.bad_move), (3, 2))
+        self.assertEqual((result.cost, result.P, result.F, result.max_F), (5, 2, 195, 298))
+        self.assertEqual(result.final, start)
+        self.assertEqual(result.counts, [0, 0, 1, 1])
+
+    def test_generated_order_is_validated_before_writing(self):
+        text = "DATA\nSIZE 2 2\n1 2\n= 3\n/\nCOST\n1 1 150 1 /\n"
+        result = self.process(text)
+        self.assertEqual((result.result, result.cost, result.F), ("решено", 150, 150))
+        self.assertIn("-- Максимум F = 200", result.text)
+        for moves in ([], [(3, 3)]):
+            with self.subTest(moves=moves), patch("pyatnashki.pipeline.solve_optimal",
+                                                 return_value=(SOLVED, moves, 1)):
+                rejected = self.process(text)
+                self.assertEqual(rejected.result, "ошибка проверки решения")
+                self.assertIn("Ошибка проверки сгенерированного решения", rejected.text)
+
+    def test_validator_accepts_empty_order_on_solved_field(self):
+        from pyatnashki.validator import validate_order
+
+        problem = parse_text("DATA\nSIZE 2 2\n1 2\n3 =\n/\nORDER\n/\n")
+        result = validate_order(problem)
+        self.assertEqual((result.code, result.cost, result.P, result.F, result.max_F), (0, 0, 3, 300, 300))
+
+    def test_validator_rejects_horizontal_wrap_and_unknown_direction(self):
+        from pyatnashki.validator import validate_order
+
+        problem = parse_text("DATA\nSIZE 2 2\n1 2\n= 3\n/\n")
+        self.assertEqual(validate_order(problem, [(2, 3)]).code, 2)
+        self.assertEqual(validate_order(problem, [(3, -1)]).code, 4)

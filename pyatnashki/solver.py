@@ -4,7 +4,7 @@ from typing import List
 
 from .config import TILE_SCORE
 from .model import Move, Problem
-from .search import DIRECTIONS, NODE_LIMIT, NOT_FOUND, SOLVED, shortest_path
+from .search import NODE_LIMIT, NOT_FOUND, SOLVED, shortest_path
 
 
 @dataclass
@@ -13,14 +13,6 @@ class Stats:
     cost: int
     P: int
     F: int
-
-
-@dataclass
-class CheckResult:
-    code: int               # 0 — корректно, 1 — нет фишки, 2 — выход за поле, 3 — клетка занята
-    bad_move: int           # номер ошибочного хода с 0 (или -1)
-    counts: List[int]
-    final: List[int]
 
 
 def is_solvable(prob: Problem) -> bool:
@@ -44,29 +36,10 @@ def is_solvable(prob: Problem) -> bool:
     return parity % 2 == distance % 2
 
 
-def check_order(prob: Problem) -> CheckResult:
-    board = prob.board.copy()
-    positions = [0] * prob.cells
-    for i, tile in enumerate(board):
-        positions[tile] = i
-    blank = positions[0]
-    counts = [0] * 4
-    for k, (tile, direction) in enumerate(prob.order):
-        if not 1 <= tile < prob.cells:
-            return CheckResult(1, k, counts, board)
-        pos = positions[tile]
-        row, col = divmod(pos, prob.M)
-        dr, dc = DIRECTIONS[direction]
-        row, col = row + dr, col + dc
-        if not (0 <= row < prob.N and 0 <= col < prob.M):
-            return CheckResult(2, k, counts, board)
-        if row * prob.M + col != blank:
-            return CheckResult(3, k, counts, board)
-        board[blank], board[pos] = tile, 0
-        positions[tile] = blank
-        blank = pos
-        counts[direction] += 1
-    return CheckResult(0, -1, counts, board)
+def check_order(prob: Problem):
+    from .validator import validate_order
+
+    return validate_order(prob)
 
 
 def placed_tiles(board: List[int]) -> int:
