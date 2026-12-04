@@ -1,98 +1,86 @@
-"""Проверка допустимых ходов и оценок вдоль последовательности ORDER."""
-import argparse
-from dataclasses import dataclass
-
-from . import output
-from .config import TILE_SCORE
-from .model import Move, Problem
-from .parsing import FormatError, parse_file
-from .search import DIRECTIONS
-from .solver import cost_of
+import sys
+from parser import BoardSize, Move, MoveCosts, parse_file
 
 
-@dataclass
-class CheckResult:
-    code: int
-    bad_move: int
-    counts: list[int]
-    final: list[int]
-    cost: int
-    P: int
-    F: int
+K = 100  # Баллы за фишку на своём месте
+DIRECTION_OFFSETS = {
+    'U': (-1, 0),
+    'D': (1, 0),
+    'L': (0, -1),
+    'R': (0, 1),
+}
 
 
-def validate_order(prob: Problem, order: list[Move] | None = None) -> CheckResult:
-    """Проверяет допустимый префикс и рассчитывает его итоговое F."""
-    if order is None:
-        order = prob.order
-    if order is None:
-        raise ValueError("отсутствует блок ORDER")
+def validate_order(
+    size: BoardSize, costs: MoveCosts, board: list[list[int]], order: list[Move]
+) -> tuple[int, int, str | None]:
+    """Return the total cost, final score and any error."""
+    rows, columns = size
+    positions = {
+        tile: (row, column)
+        for row, cells in enumerate(board)
+        for column, tile in enumerate(cells)
+    }
+    cost_by_direction = dict(zip('UDLR', costs))
+    total_cost = 0
+    error = None
 
-    cols, cells = prob.M, prob.cells
-    offsets = tuple(dr * cols + dc for dr, dc in DIRECTIONS)
-    positions = [0] * cells
-    for i, tile in enumerate(prob.board):
-        positions[tile] = i
-
-    blank = positions[0]
-    counts = [0] * 4
-    code, bad_move = 0, -1
-    for k, (tile, direction) in enumerate(order):
-        if not 1 <= tile < cells:
-            code = 1
-        elif not 0 <= direction < len(offsets):
-            code = 4
+    for move_number, (tile, direction) in enumerate(order, start=1):
+        if tile == 0:
+            reason = 'нельзя перемещать пустую клетку'
+        elif tile not in positions:
+            reason = f'фишка {tile} отсутствует на поле'
         else:
-            pos = positions[tile]
-            target = pos + offsets[direction]
-            crosses_row = direction >= 2 and target // cols != pos // cols
-            if target == blank and not crosses_row:
-                positions[tile], blank = blank, pos
-                counts[direction] += 1
+            row, column = positions[tile]
+            row_offset, column_offset = DIRECTION_OFFSETS[direction]
+            destination = row + row_offset, column + column_offset
+            if destination == positions[0]:
+                positions[0], positions[tile] = positions[tile], destination
+                total_cost += cost_by_direction[direction]
                 continue
-            code = 2 if crosses_row or not 0 <= target < cells else 3
-        bad_move = k
+            reason = 'ход не ведёт в соседнюю свободную клетку'
+
+        error = f'Недопустимый ход №{move_number}: {tile} {direction}. Причина: {reason}.'
         break
 
-    positions[0] = blank
-    final = [0] * cells
-    placed = 0
-    for tile, pos in enumerate(positions):
-        final[pos] = tile
-        placed += tile == pos + 1
-    total = cost_of(prob.cost, counts)
-    return CheckResult(code, bad_move, counts, final, total, placed, TILE_SCORE * placed - total)
+    correct_tiles = sum(
+        tile != 0 and tile == row * columns + column + 1
+        for tile, (row, column) in positions.items()
+    )
+    total_tiles = rows * columns - 1
+    if error is None and correct_tiles != total_tiles:
+        error = (
+            f'Решение не завершено: на своих местах {correct_tiles} '
+            f'из {total_tiles} фишек.'
+        )
+
+    final_score = K * correct_tiles - total_cost
+    return total_cost, final_score, error
 
 
-def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Проверка последовательности ORDER")
-    parser.add_argument("input", help="файл с полем и блоком ORDER")
-    args = parser.parse_args(argv)
+def main() -> int:
+    if len(sys.argv) != 2:
+        print('Использование: python validator.py путь_к_файлу')
+        return 1
+
     try:
-        problem = parse_file(args.input)
-    except FormatError as error:
-        print(output.bad_format(error).rstrip())
-        return 1
-    except OSError as error:
-        print(f"Не удалось прочитать файл: {error}")
-        return 1
-    if problem.order is None:
-        print("Ошибка: отсутствует блок ORDER")
+        size, costs, board, order = parse_file(sys.argv[1])
+    except (OSError, ValueError) as error:
+        print(f'Ошибка чтения или формата файла: {error}')
         return 1
 
-    result = validate_order(problem)
-    if result.code:
-        tile, direction = problem.order[result.bad_move]
-        line, _ = output.check_error(result.bad_move, tile, direction, result.code)
-    elif result.P != problem.tiles:
-        line = f"Решение не завершено: на своих местах {result.P} из {problem.tiles} фишек"
-    else:
-        line = "ORDER корректен"
-    print(line)
-    print(f"Стоимость выполненных ходов = {result.cost}")
-    print(f"F после выполненных ходов = {result.F}")
-    return int(result.code != 0 or result.P != problem.tiles)
+    if isinstance(order, str):
+        print('Ошибка: отсутствует секция ORDER')
+        return 1
+
+    total_cost, final_score, error = validate_order(size, costs, board.tolist(), order)
+    if error is not None:
+        print(error)
+
+    print(f'Стоимость выполненных ходов = {total_cost}')
+    print(f'Итоговая F = {final_score}')
+    return 1 if error is not None else 0
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+if __name__ == '__main__':
+    sys.exit(main())
