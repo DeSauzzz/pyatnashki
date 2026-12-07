@@ -2,11 +2,17 @@
 from heapq import heappop, heappush
 from sys import maxsize
 
-from .config import DEFAULT_PDB, PDB_CHOICES
+from .config import DEFAULT_PDB, MAX_SIDE, PDB_CHOICES
 
 # Смещения фишки в порядке U, D, L, R. Обратное направление: d ^ 1.
 DIRECTIONS = ((-1, 0), (1, 0), (0, -1), (0, 1))
 SOLVED, NODE_LIMIT, NOT_FOUND = range(3)
+
+# В последнем поле записи очереди храним координату пустой клетки,
+# два признака ограничений последнего хода и число выходов из линий.
+_BLANK_BITS = (MAX_SIDE * MAX_SIDE - 1).bit_length()
+_BLANK_MASK = (1 << _BLANK_BITS) - 1
+_DETOUR_SHIFT = _BLANK_BITS + 2
 
 
 def _tile_at(state, cell, width, mask):
@@ -93,30 +99,47 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None)
     ]
 
     initial_steps = initial_cost = 0
+    last_move_flags = detour_count = 0
+    last_tiles = (n - cols, n - 1)
+    last_lines = (rows - 1, cols - 1)
     for p in range(n):
         tile = _tile_at(start, p, width, mask)
         if tile:
             r, c = coordinates[p]
             tr, tc = coordinates[tile - 1]
+            if tile == last_tiles[0] and r != last_lines[0]:
+                last_move_flags |= 1
+            if tile == last_tiles[1] and c != last_lines[1]:
+                last_move_flags |= 2
             initial_steps += abs(tr - r) + abs(tc - c)
             initial_cost += abs(tr - r) * costs[int(tr > r)]
             initial_cost += abs(tc - c) * costs[2 + int(tc > c)]
     pair_costs = (costs[0] + costs[1], costs[2] + costs[3])
+    cheapest_pair = min(pair_costs)
     for axis, count in enumerate((rows, cols)):
         for index in range(count):
             detours = _estimate_line(start, rows, cols, width, mask, axis, index, table)
+            detour_count += detours
             initial_steps += 2 * detours
             initial_cost += pair_costs[axis] * detours
+
+    # Последняя фишка должна пройти через правый нижний угол. Если ни одна
+    # из двух возможных фишек ещё не на нужном краю, обязателен лишний ход
+    # туда и обратно. При наличии линейного конфликта эта пара уже может
+    # учитываться в оценке, поэтому применяем поправку только без конфликтов.
+    bonus = int(initial_steps > 0 and detour_count == 0 and last_move_flags == 3)
+    packed_blank = blank | (last_move_flags << _BLANK_BITS) | (detour_count << _DETOUR_SHIFT)
 
     # При равном числе ходов та же оценка учитывает стоимость обязательных
     # перемещений. Python int сохраняет точность для любых входных стоимостей.
     # best: (ходы, стоимость, предыдущая позиция пустой клетки, направление).
     best = {start: (0, 0, -1, -1)}
-    queue = [(initial_steps, initial_cost, 0, 0, start, blank)]
+    queue = [(initial_steps + 2 * bonus, initial_cost + cheapest_pair * bonus, 0, 0, start, packed_blank)]
     expanded = 0
     moves = []
     while queue:
-        f_steps, f_cost, neg_depth, cost, state, blank = heappop(queue)
+        f_steps, f_cost, neg_depth, cost, state, packed_blank = heappop(queue)
+        blank = packed_blank & _BLANK_MASK
         depth, best_cost, previous_blank, _ = best[state]
         if (-neg_depth, cost) != (depth, best_cost):
             continue
@@ -130,6 +153,11 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None)
             moves.reverse()
             return SOLVED, moves, expanded
         expanded += 1
+        last_move_flags = (packed_blank >> _BLANK_BITS) & 3
+        detour_count = packed_blank >> _DETOUR_SHIFT
+        bonus = int(detour_count == 0 and last_move_flags == 3)
+        base_steps = f_steps - 2 * bonus
+        base_cost = f_cost - cheapest_pair * bonus
 
         for direction, dest in enumerate(neighbors[blank]):
             if dest < 0 or dest == previous_blank:
@@ -154,13 +182,25 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None)
             # При сдвиге вдоль линии взаимный порядок фишек в ней сохраняется.
             # В перпендикулярных линиях конфликт может измениться лишь в
             # целевой линии сдвинутой фишки.
+            detour_change = 0
             if target == before or target == after:
-                extra += (
+                detour_change = (
                     _estimate_line(successor, rows, cols, width, mask, axis, target, table)
                     - _estimate_line(state, rows, cols, width, mask, axis, target, table)
                 )
+            extra += detour_change
+
+            next_flags = last_move_flags
+            if tile == last_tiles[axis]:
+                axis_bit = 1 << axis
+                next_flags = (last_move_flags & ~axis_bit) | (int(after != last_lines[axis]) << axis)
+            next_detours = detour_count + detour_change
+            next_packed_blank = dest | (next_flags << _BLANK_BITS) | (next_detours << _DETOUR_SHIFT)
+            next_steps = base_steps + 2 * extra
+            next_bonus = int(next_steps > next_depth and next_detours == 0 and next_flags == 3)
             best[successor] = (next_depth, next_cost, blank, direction)
-            heappush(queue, (f_steps + 2 * extra, f_cost + pair_costs[axis] * extra,
-                             -next_depth, next_cost, successor, dest))
+            heappush(queue, (next_steps + 2 * next_bonus,
+                             base_cost + pair_costs[axis] * extra + cheapest_pair * next_bonus,
+                             -next_depth, next_cost, successor, next_packed_blank))
 
     return NOT_FOUND, moves, expanded
