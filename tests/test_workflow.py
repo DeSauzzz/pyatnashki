@@ -135,6 +135,13 @@ class PuzzleWorkflowTests(TestCase):
         self.assertEqual((code, len(problem.order)), (SOLVED, 24))
         self.assertEqual(cost_of(problem.cost, check_order(problem).counts), 87)
 
+    def test_last_move_bound_finds_weighted_solution_within_node_limit(self):
+        text = ("DATA\nSIZE 4 4\n2 6 15 10\n9 4 11 5\n7 14 = 12\n3 1 13 8\n/\n"
+                "COST\n0 2 8 5 /\n")
+        result = self.process(text, max_nodes=200_000)
+        self.assertEqual((result.result, result.moves, result.cost, result.P),
+                         ("решено", 50, 177, 15))
+
     def test_parallel_ida_keeps_optimal_length_and_node_limit(self):
         from numba import config, get_num_threads
         from pyatnashki.ida_parallel import search_parallel
