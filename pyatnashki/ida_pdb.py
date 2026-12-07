@@ -4,6 +4,8 @@ from functools import lru_cache
 import numpy as np
 from numba import njit
 
+from . import pdb78
+from .config import DEFAULT_PDB
 from .pdb_cache import cache_path, read_table, write_table
 from .search import NODE_LIMIT, NOT_FOUND, SOLVED
 from .search_numba import search_compiled
@@ -18,6 +20,7 @@ PROJECTION_SIZE = 2 * CHANNEL_SIZE
 MAX_DEPTH = 80
 ASTAR_PROBE_STATES = 8_192
 GOAL = np.uint64(0x0FEDCBA987654321)
+NO_SHAPE_OFFSETS = np.empty((0, 0), dtype=np.int32)
 
 
 @njit(cache=True)
@@ -109,24 +112,39 @@ def _prepare():
         entries = _build_tables(neighbors)
         write_table(path, entries)
     tables = tuple(np.split(entries, np.cumsum(TABLE_SIZES)[:-1]))
+    groups, shifts = _pattern_mapping(PATTERNS)
+    return tables, neighbors, groups, shifts
 
+
+def _pattern_mapping(patterns):
     groups = np.zeros((2, 16), dtype=np.int8)
     shifts = np.zeros_like(groups)
-    for group, tiles in enumerate(PATTERNS):
+    for group, tiles in enumerate(patterns):
         for slot, tile in enumerate(tiles):
             reflected = _transpose(tile - 1) + 1
             groups[0, tile] = groups[1, reflected] = group
             shifts[0, tile] = shifts[1, reflected] = 4 * slot
-    return tables, neighbors, groups, shifts
+    return groups, shifts
+
+
+@lru_cache(maxsize=1)
+def _prepare_78():
+    tables, offsets = pdb78.load_tables()
+    groups, shifts = _pattern_mapping(pdb78.PATTERNS)
+    return tables, offsets, _neighbors(), groups, shifts
 
 
 @njit(inline="always")
 def _estimate(keys):
-    return max(keys[CHANNEL_SIZE - 1], keys[PROJECTION_SIZE - 1])
+    return max(keys[len(keys) // 2 - 1], keys[-1])
 
 
 @njit(inline="always")
-def _project_move(state, blank, dest, keys, new_keys, tables, groups, shifts, remaining):
+def _project_move(state, blank, dest, keys, new_keys, tables, offsets, groups, shifts, remaining):
+    # Длина кортежа постоянна в каждой специализации Numba.
+    if len(tables) == 2:
+        return pdb78.project_move(state, blank, dest, keys, new_keys, tables, offsets,
+                                  groups, shifts, remaining)
     tile = (state >> (4 * dest)) & np.uint64(15)
     delta = blank ^ dest
     reflected_delta = ((delta & 3) << 2) | (delta >> 2)
@@ -144,13 +162,13 @@ def _project_move(state, blank, dest, keys, new_keys, tables, groups, shifts, re
         new_keys[offset + group] = new
         new_keys[offset + PATTERN_COUNT] = h
     successor = state ^ ((tile << (4 * dest)) | (tile << (4 * blank)))
-    return successor, tile, _estimate(new_keys)
+    return successor, tile, max(new_keys[CHANNEL_SIZE - 1], new_keys[PROJECTION_SIZE - 1])
 
 
 @njit(cache=True)
-def _ida(start, start_blank, start_keys, tables, neighbors, groups, shifts, max_nodes):
+def _ida(start, start_blank, start_keys, tables, offsets, neighbors, groups, shifts, max_nodes):
     states = np.empty(MAX_DEPTH + 1, dtype=np.uint64)
-    keys = np.empty((MAX_DEPTH + 1, PROJECTION_SIZE), dtype=np.int32)
+    keys = np.empty((MAX_DEPTH + 1, len(start_keys)), dtype=np.int32)
     blanks = np.empty(MAX_DEPTH + 1, dtype=np.int8)
     next_direction = np.empty(MAX_DEPTH + 1, dtype=np.int8)
     directions = np.empty(MAX_DEPTH, dtype=np.int8)
@@ -169,8 +187,7 @@ def _ida(start, start_blank, start_keys, tables, neighbors, groups, shifts, max_
         expanded += 1
         depth = 0
         states[0], blanks[0], next_direction[0] = start, start_blank, 0
-        for i in range(PROJECTION_SIZE):
-            keys[0, i] = start_keys[i]
+        keys[0] = start_keys
         while depth >= 0:
             direction = next_direction[depth]
             if direction == 4 or depth == bound:
@@ -184,7 +201,7 @@ def _ida(start, start_blank, start_keys, tables, neighbors, groups, shifts, max_
 
             successor, tile, h = _project_move(
                 states[depth], blank, dest, keys[depth], keys[depth + 1],
-                tables, groups, shifts, bound - depth - 1,
+                tables, offsets, groups, shifts, bound - depth - 1,
             )
             if depth + 1 + h > bound:
                 continue
@@ -203,8 +220,7 @@ def _ida(start, start_blank, start_keys, tables, neighbors, groups, shifts, max_
     return NODE_LIMIT if expanded >= max_nodes else NOT_FOUND, tiles[:0], directions[:0], expanded
 
 
-def _pack_start(board, groups, shifts, tables):
-    state = np.uint64(sum(tile << (4 * i) for i, tile in enumerate(board)))
+def _pack_keys(board, groups, shifts, tables):
     keys = np.zeros(PROJECTION_SIZE, dtype=np.int32)
     for i, tile in enumerate(board):
         if tile:
@@ -212,19 +228,30 @@ def _pack_start(board, groups, shifts, tables):
             keys[CHANNEL_SIZE + groups[1, tile]] |= _transpose(i) << int(shifts[1, tile])
     for offset in (0, CHANNEL_SIZE):
         keys[offset + PATTERN_COUNT] = sum(int(table[keys[offset + g]]) for g, table in enumerate(tables))
-    return state, keys
+    return keys
 
 
-def search_ida(board, blank, max_nodes):
-    tables, neighbors, groups, shifts = _prepare()
-    state, keys = _pack_start(board, groups, shifts, tables)
+def _prepare_search(board, pdb):
+    state = np.uint64(sum(tile << (4 * i) for i, tile in enumerate(board)))
+    if pdb == "7-8":
+        tables, offsets, neighbors, groups, shifts = _prepare_78()
+        keys = pdb78.pack_keys(board, groups, shifts, tables, offsets)
+    else:
+        tables, neighbors, groups, shifts = _prepare()
+        offsets = NO_SHAPE_OFFSETS
+        keys = _pack_keys(board, groups, shifts, tables)
+    return state, keys, tables, offsets, neighbors, groups, shifts
+
+
+def search_ida(board, blank, max_nodes, *, pdb=DEFAULT_PDB):
+    state, keys, tables, offsets, neighbors, groups, shifts = _prepare_search(board, pdb)
     code, tiles, directions, expanded = _ida(
-        state, blank, keys, tables, neighbors, groups, shifts, max_nodes
+        state, blank, keys, tables, offsets, neighbors, groups, shifts, max_nodes
     )
     return code, list(zip(tiles.tolist(), directions.tolist())), expanded
 
 
-def search_hybrid(board, blank, costs, max_nodes, *, ida_workers=1):
+def search_hybrid(board, blank, costs, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB):
     """Завершает лёгкие задачи через A*, тяжёлые передаёт в IDA*."""
     probe_limit = min(max_nodes, ASTAR_PROBE_STATES)
     code, moves, expanded = search_compiled(board, blank, 4, 4, costs, probe_limit)
@@ -234,9 +261,9 @@ def search_hybrid(board, blank, costs, max_nodes, *, ida_workers=1):
     if ida_workers > 1:
         from .ida_parallel import search_parallel
 
-        code, moves, ida_expanded = search_parallel(board, blank, max_nodes, ida_workers)
+        code, moves, ida_expanded = search_parallel(board, blank, max_nodes, ida_workers, pdb=pdb)
     else:
-        code, moves, ida_expanded = search_ida(board, blank, max_nodes)
+        code, moves, ida_expanded = search_ida(board, blank, max_nodes, pdb=pdb)
     expanded += ida_expanded
     if code == SOLVED:
         return code, moves, expanded

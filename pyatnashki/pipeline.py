@@ -3,6 +3,7 @@ import os
 import time
 
 from . import output
+from .config import DEFAULT_PDB
 from .model import TestResult
 from .parsing import FormatError, parse_file
 from .solver import NODE_LIMIT, NOT_FOUND, is_solvable, solve_optimal
@@ -30,8 +31,8 @@ def _check_mode(prob, res):
         res.detail = " | ".join(filter(None, (res.detail, output.no_solution().strip())))
 
 
-def _solve_mode(prob, res, max_nodes, ida_workers):
-    code, moves, expanded = solve_optimal(prob, max_nodes, ida_workers=ida_workers)
+def _solve_mode(prob, res, max_nodes, ida_workers, pdb):
+    code, moves, expanded = solve_optimal(prob, max_nodes, ida_workers=ida_workers, pdb=pdb)
     if code == NOT_FOUND:
         res.result, res.text = "нет решения", output.no_solution()
     elif code == NODE_LIMIT:
@@ -50,7 +51,7 @@ def _solve_mode(prob, res, max_nodes, ida_workers):
         res.text = output.solution(prob, moves, st)
 
 
-def process_file(path, max_nodes, *, ida_workers=1):
+def process_file(path, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB):
     """Возвращает TestResult; текст файла результата - в поле text."""
     t0 = time.perf_counter()
     res = TestResult(test=os.path.basename(path))
@@ -63,6 +64,6 @@ def process_file(path, max_nodes, *, ida_workers=1):
         if prob.order is not None:
             _check_mode(prob, res)
         else:
-            _solve_mode(prob, res, max_nodes, ida_workers)
+            _solve_mode(prob, res, max_nodes, ida_workers, pdb)
     res.time = f"{time.perf_counter() - t0:.3f}"
     return res

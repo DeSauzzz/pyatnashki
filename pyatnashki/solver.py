@@ -1,6 +1,7 @@
 """Проверка разрешимости и поиск решения."""
 from typing import List
 
+from .config import DEFAULT_PDB
 from .model import Problem
 from .search import NODE_LIMIT, NOT_FOUND, SOLVED, shortest_path
 
@@ -36,9 +37,9 @@ def cost_of(cost: List[int], counts: List[int]) -> int:
     return sum(c * k for c, k in zip(cost, counts))
 
 
-def solve_optimal(prob: Problem, max_nodes: int, *, ida_workers=1):
+def solve_optimal(prob: Problem, max_nodes: int, *, ida_workers=1, pdb=DEFAULT_PDB):
     """Возвращает (код, ходы, раскрытые узлы)."""
     if not is_solvable(prob):
         return NOT_FOUND, [], 0
     return shortest_path(prob.board, prob.N, prob.M, prob.cost, max_nodes,
-                         ida_workers=ida_workers)
+                         ida_workers=ida_workers, pdb=pdb)
