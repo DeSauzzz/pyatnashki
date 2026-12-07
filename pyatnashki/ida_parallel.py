@@ -2,8 +2,8 @@
 import numpy as np
 from numba import get_num_threads, njit, prange, set_num_threads
 
-from .ida_pdb import (GOAL, MAX_DEPTH, PROJECTION_SIZE, _estimate, _pack_start,
-                      _prepare, _project_move, search_ida)
+from .config import DEFAULT_PDB
+from .ida_pdb import GOAL, MAX_DEPTH, _estimate, _prepare_search, _project_move, search_ida
 from .search import NODE_LIMIT, NOT_FOUND, SOLVED
 
 SPLIT = 4
@@ -13,9 +13,9 @@ BATCH_SIZE = 8
 
 
 @njit(cache=True, nogil=True)
-def _scan(state, blank, previous, start_keys, tables, neighbors, groups, shifts, bound, budget):
+def _scan(state, blank, previous, start_keys, tables, offsets, neighbors, groups, shifts, bound, budget):
     states = np.empty(MAX_DEPTH + 1, np.uint64)
-    keys = np.empty((MAX_DEPTH + 1, PROJECTION_SIZE), np.int32)
+    keys = np.empty((MAX_DEPTH + 1, len(start_keys)), np.int32)
     blanks = np.empty(MAX_DEPTH + 1, np.int8)
     next_direction = np.empty(MAX_DEPTH + 1, np.int8)
     moves = np.empty((MAX_DEPTH, 2), np.int8)
@@ -25,8 +25,7 @@ def _scan(state, blank, previous, start_keys, tables, neighbors, groups, shifts,
         return NODE_LIMIT, moves[:0], 0
     depth, expanded = 0, 1
     states[0], blanks[0], next_direction[0] = state, blank, 0
-    for i in range(PROJECTION_SIZE):
-        keys[0, i] = start_keys[i]
+    keys[0] = start_keys
     while depth >= 0:
         direction = next_direction[depth]
         if direction == 4 or depth == bound:
@@ -40,7 +39,7 @@ def _scan(state, blank, previous, start_keys, tables, neighbors, groups, shifts,
             continue
         successor, tile, h = _project_move(
             states[depth], blank, dest, keys[depth], keys[depth + 1],
-            tables, groups, shifts, bound - depth - 1,
+            tables, offsets, groups, shifts, bound - depth - 1,
         )
         if depth + 1 + h > bound:
             continue
@@ -56,9 +55,9 @@ def _scan(state, blank, previous, start_keys, tables, neighbors, groups, shifts,
 
 
 @njit(cache=True)
-def _frontier(start, blank, start_keys, tables, neighbors, groups, shifts):
+def _frontier(start, blank, start_keys, tables, offsets, neighbors, groups, shifts):
     states = np.empty((2, MAX_FRONTIER), np.uint64)
-    keys = np.empty((2, MAX_FRONTIER, PROJECTION_SIZE), np.int32)
+    keys = np.empty((2, MAX_FRONTIER, len(start_keys)), np.int32)
     blanks = np.empty((2, MAX_FRONTIER), np.int8)
     previous = np.empty((2, MAX_FRONTIER), np.int8)
     prefixes = np.empty((2, MAX_FRONTIER, SPLIT, 2), np.int8)
@@ -66,8 +65,7 @@ def _frontier(start, blank, start_keys, tables, neighbors, groups, shifts):
     inner_estimates = np.empty(MAX_PREFIXES, np.int16)
     a, size, inner_size = 0, 1, 0
     states[a, 0], blanks[a, 0], previous[a, 0] = start, blank, -1
-    for j in range(PROJECTION_SIZE):
-        keys[a, 0, j] = start_keys[j]
+    keys[a, 0] = start_keys
     estimates[a, 0] = _estimate(start_keys)
     for depth in range(SPLIT):
         b, count = 1 - a, 0
@@ -84,7 +82,7 @@ def _frontier(start, blank, start_keys, tables, neighbors, groups, shifts):
                     continue
                 state, tile, h = _project_move(
                     states[a, i], blank, dest, keys[a, i], keys[b, count],
-                    tables, groups, shifts, MAX_DEPTH,
+                    tables, offsets, groups, shifts, MAX_DEPTH,
                 )
                 states[b, count], blanks[b, count], previous[b, count] = state, dest, blank
                 estimates[b, count] = max(estimates[a, i], depth + 1 + h)
@@ -99,7 +97,7 @@ def _frontier(start, blank, start_keys, tables, neighbors, groups, shifts):
 
 
 @njit(cache=True, parallel=True)
-def _scan_batch(active, states, keys, blanks, previous, tables, neighbors,
+def _scan_batch(active, states, keys, blanks, previous, tables, offsets, neighbors,
                 groups, shifts, bound, budget, workers):
     codes = np.full(workers, NOT_FOUND, np.int8)
     sums = np.zeros(workers, np.int64)
@@ -112,7 +110,7 @@ def _scan_batch(active, states, keys, blanks, previous, tables, neighbors,
         for j in range(worker, len(active), workers):
             i = active[j]
             code, path, count = _scan(
-                states[i], blanks[i], previous[i], keys[i], tables,
+                states[i], blanks[i], previous[i], keys[i], tables, offsets,
                 neighbors, groups, shifts, bound - SPLIT, quota - expanded,
             )
             expanded += count
@@ -127,23 +125,22 @@ def _scan_batch(active, states, keys, blanks, previous, tables, neighbors,
     return codes, sums, indices, lengths, moves
 
 
-def search_parallel(board, blank, max_nodes, workers):
+def search_parallel(board, blank, max_nodes, workers, *, pdb=DEFAULT_PDB):
     previous_threads = get_num_threads()
     set_num_threads(workers)
     try:
-        return _solve_parallel(board, blank, max_nodes, workers)
+        return _solve_parallel(board, blank, max_nodes, workers, pdb)
     finally:
         set_num_threads(previous_threads)
 
 
-def _solve_parallel(board, blank, max_nodes, workers):
-    tables, neighbors, groups, shifts = _prepare()
-    state, start_keys = _pack_start(board, groups, shifts, tables)
+def _solve_parallel(board, blank, max_nodes, workers, pdb):
+    state, start_keys, tables, offsets, neighbors, groups, shifts = _prepare_search(board, pdb)
     states, keys, blanks, previous, prefixes, estimates, inner = _frontier(
-        state, blank, start_keys, tables, neighbors, groups, shifts
+        state, blank, start_keys, tables, offsets, neighbors, groups, shifts
     )
     if not len(states):
-        return search_ida(board, blank, max_nodes)
+        return search_ida(board, blank, max_nodes, pdb=pdb)
     parity = (blank // 4 + blank % 4) & 1
     bound = int(inner[0])
     bound += (bound ^ parity) & 1
@@ -162,7 +159,7 @@ def _solve_parallel(board, blank, max_nodes, workers):
         for offset in range(0, len(active), batch_size):
             batch = active[offset:offset + batch_size]
             codes, counts, indices, lengths, tails = _scan_batch(
-                batch, states, keys, blanks, previous, tables, neighbors, groups, shifts,
+                batch, states, keys, blanks, previous, tables, offsets, neighbors, groups, shifts,
                 bound, max_nodes - expanded, min(workers, len(batch))
             )
             expanded += int(counts.sum())
@@ -174,7 +171,7 @@ def _solve_parallel(board, blank, max_nodes, workers):
             if NODE_LIMIT in codes:
                 # Порог мог завершиться с неравномерным расходом квот.
                 code, tail, extra = _scan(
-                    state, blank, -1, start_keys, tables, neighbors,
+                    state, blank, -1, start_keys, tables, offsets, neighbors,
                     groups, shifts, bound, max_nodes - expanded,
                 )
                 expanded += extra

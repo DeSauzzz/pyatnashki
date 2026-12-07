@@ -2,6 +2,8 @@
 from heapq import heappop, heappush
 from sys import maxsize
 
+from .config import DEFAULT_PDB, PDB_CHOICES
+
 # Смещения фишки в порядке U, D, L, R. Обратное направление: d ^ 1.
 DIRECTIONS = ((-1, 0), (1, 0), (0, -1), (0, 1))
 SOLVED, NODE_LIMIT, NOT_FOUND = range(3)
@@ -41,8 +43,10 @@ def _estimate_line(state, rows, cols, width, mask, axis, line, table):
     return _line_detours(state, rows, cols, width, mask, axis, line)
 
 
-def shortest_path(board, rows, cols, costs, max_nodes, *, ida_workers=1):
+def shortest_path(board, rows, cols, costs, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB):
     """Ищет кратчайший путь на поле, для которого уже проверена разрешимость."""
+    if pdb not in PDB_CHOICES:
+        raise ValueError(f"неизвестное разбиение PDB {pdb!r}")
     n = len(board)
     blank = board.index(0)
     if rows == 1 or cols == 1:
@@ -67,7 +71,7 @@ def shortest_path(board, rows, cols, costs, max_nodes, *, ida_workers=1):
         if rows == cols == 4 and costs[0] + costs[1] == costs[2] + costs[3]:
             from .ida_pdb import search_hybrid
 
-            return search_hybrid(board, blank, tuple(costs), max_nodes, ida_workers=ida_workers)
+            return search_hybrid(board, blank, tuple(costs), max_nodes, ida_workers=ida_workers, pdb=pdb)
 
         from .search_numba import search_compiled
 

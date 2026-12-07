@@ -158,18 +158,36 @@ class PuzzleWorkflowTests(TestCase):
 
     def test_pdb_disk_cache_detects_truncation_and_corruption(self):
         import numpy as np
-        from pyatnashki.pdb_cache import read_table, write_table
+        from pyatnashki.pdb_cache import PDBCacheError, read_mapped_table, read_table, write_table
 
         table = np.array([0, 2, 255, 4], dtype=np.uint8)
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "cache" / "table.bin"
             write_table(path, table)
             self.assertEqual(read_table(path, table.size).tolist(), table.tolist())
+            self.assertEqual(read_mapped_table(path, table.size).tolist(), table.tolist())
             intact = path.read_bytes()
             path.write_bytes(intact[:-1])
             self.assertIsNone(read_table(path, table.size))
+            with self.assertRaises(PDBCacheError):
+                read_mapped_table(path, table.size)
             path.write_bytes(intact[:-1] + b"\x05")
             self.assertIsNone(read_table(path, table.size))
+            with self.assertRaisesRegex(PDBCacheError, "tools.build_pdb78"):
+                read_mapped_table(path, table.size)
+
+    def test_pdb78_is_loaded_only_on_ida_search(self):
+        from pyatnashki.pdb_cache import PDBCacheError
+
+        problem = parse_text(
+            "DATA\nSIZE 4 4\n6 10 4 13\n2 8 1 15\n3 12 = 9\n14 7 5 11\n/\n"
+        )
+        with patch("pyatnashki.ida_pdb._prepare_78", side_effect=PDBCacheError("PDB 7–8 отсутствует")) as prepare:
+            self.assertEqual(solve_optimal(problem, 100, pdb="7-8")[0], NODE_LIMIT)
+            prepare.assert_not_called()
+            with self.assertRaisesRegex(PDBCacheError, "PDB 7–8"):
+                solve_optimal(problem, 500_000, pdb="7-8")
+            prepare.assert_called_once()
 
     def test_validator_scores_legal_prefix_without_mutating_input(self):
         from pyatnashki.validator import validate_order

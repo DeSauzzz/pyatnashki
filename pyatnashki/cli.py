@@ -3,7 +3,8 @@ import argparse
 import os
 import time
 
-from .config import DEFAULT_MAX_NODES
+from .config import DEFAULT_MAX_NODES, DEFAULT_PDB, PDB_CHOICES
+from .pdb_cache import PDBCacheError
 from .pipeline import process_file
 from .report import write_summary
 
@@ -25,6 +26,8 @@ def main(argv=None):
     ap.add_argument("--max-nodes", type=int, default=DEFAULT_MAX_NODES)
     ap.add_argument("--ida-workers", type=int, default=1,
                     help="число потоков IDA* для сложных полей 4 × 4 (по умолчанию 1)")
+    ap.add_argument("--pdb", choices=PDB_CHOICES, default=DEFAULT_PDB,
+                    help="разбиение фишек для IDA* (по умолчанию 6-6-3)")
     args = ap.parse_args(argv)
     if args.ida_workers < 1:
         ap.error("--ida-workers должен быть положительным числом")
@@ -40,7 +43,10 @@ def main(argv=None):
 
     results, t_all = [], time.perf_counter()
     for path in files:
-        res = process_file(path, args.max_nodes, ida_workers=args.ida_workers)
+        try:
+            res = process_file(path, args.max_nodes, ida_workers=args.ida_workers, pdb=args.pdb)
+        except PDBCacheError as error:
+            ap.exit(2, f"{ap.prog}: {error}\n")
         name = os.path.splitext(os.path.basename(path))[0] + "_result.txt"
         with open(os.path.join(outdir, name), "w", encoding="utf-8") as f:
             f.write(res.text)

@@ -5,17 +5,44 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from zlib import crc32
 
-import numpy as np
+
+class PDBCacheError(Exception):
+    """Недоступная таблица шаблонов."""
 
 
-def cache_path():
+def cache_path(filename="pdb-663-v1.bin"):
     override = os.environ.get("PYATNASHKI_PDB_CACHE_DIR")
     root = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
     directory = Path(override) if override else Path(root) / "pyatnashki"
-    return directory / "pdb-663-v1.bin"
+    return directory / filename
+
+
+def payload_info(stream):
+    """Размер и CRC32 полезной нагрузки от текущей позиции до конца."""
+    size = checksum = 0
+    for chunk in iter(lambda: stream.read(1 << 20), b""):
+        size += len(chunk)
+        checksum = crc32(chunk, checksum)
+    return size, checksum
+
+
+def read_mapped_table(path, size):
+    import numpy as np
+
+    rebuild = "Соберите PDB 7–8 командой python -m tools.build_pdb78"
+    try:
+        with path.open("rb") as stream:
+            checksum = stream.read(4)
+            if len(checksum) == 4 and payload_info(stream) == (size, int.from_bytes(checksum, "little")):
+                return np.memmap(stream, dtype=np.uint8, mode="r", offset=4, shape=(size,))
+    except (OSError, ValueError) as error:
+        raise PDBCacheError(f"не удалось открыть {path}. {rebuild}") from error
+    raise PDBCacheError(f"повреждён файл {path}. {rebuild}")
 
 
 def read_table(path, size):
+    import numpy as np
+
     try:
         with path.open("rb") as stream:
             checksum = stream.read(4)
