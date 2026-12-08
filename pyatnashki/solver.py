@@ -46,7 +46,7 @@ def solve_optimal(prob: Problem, max_nodes: int, *, ida_workers=1, pdb=DEFAULT_P
                          ida_workers=ida_workers, pdb=pdb)
 
 
-def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB):
+def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perimeter=False):
     """К результату поиска добавляет нижнюю границу стоимости при остановке."""
     costs = tuple(prob.cost)
     if (prob.N != 4 or prob.M != 4 or costs[0] + costs[1] == costs[2] + costs[3]
@@ -61,4 +61,22 @@ def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB):
 
     from .search_numba import search_bounded_4x4
 
-    return search_bounded_4x4(prob.board, costs, max_nodes)
+    result = search_bounded_4x4(prob.board, costs, max_nodes, use_perimeter=perimeter)
+    code, moves, expanded, lower_cost = result
+    if code != NODE_LIMIT or min(costs[0] + costs[1], costs[2] + costs[3]) != 0:
+        return result
+    current_cost = sum(costs[d] for _, d in moves) if moves else None
+    if current_cost == lower_cost:
+        return result
+
+    from .free_axis import search_free_axis
+    from .perimeter import perimeter_size
+
+    component_limit = max_nodes - perimeter_size(max_nodes) if perimeter else max_nodes
+    component_code, candidate, visited = search_free_axis(prob.board, costs, component_limit)
+    if component_code != SOLVED:
+        return code, moves, expanded + visited, lower_cost
+    optimal_cost = sum(costs[d] for _, d in candidate)
+    if (optimal_cost == current_cost) and len(moves) <= len(candidate):
+        candidate = moves
+    return code, candidate, expanded + visited, optimal_cost

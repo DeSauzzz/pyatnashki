@@ -23,6 +23,8 @@ _WALK_INDEX_BITS = 15
 _WALK_INDEX_MASK = (1 << _WALK_INDEX_BITS) - 1
 _AXIS_STEPS_SHIFT = 2 * _WALK_INDEX_BITS
 _AXIS_STEPS_BITS = 6
+# На 4×4 координата занимает четыре бита. Следующий бит помечает путь до цели.
+_TERMINAL_BIT = 16
 
 
 def _tile_at(state, cell, width, mask):
@@ -75,14 +77,43 @@ def _walking_extra(projection, distances, pair_costs, bonus):
     return 2 * bonus, min(pair_costs) * bonus
 
 
+def _new_best(start, storage):
+    return {start: (0, 0, -1, -1)}
+
+
+def _lookup(best, state):
+    return best.get(state, (-1, 0, -1, -1))
+
+
+def _save(best, state, cost, depth, parent_blank, direction):
+    best[state] = (cost, depth, parent_blank, direction)
+
+
+def _count(best):
+    return len(best)
+
+
+def _reserve(best, max_nodes):
+    return best
+
+
+def _tail_label(perimeter, state):
+    return (-1, -1)
+
+
+def _append_tail(perimeter, state, blank, width, mask, moves):
+    pass
+
+
 def _reconstruct(best, state, blank, width, mask):
     moves = []
-    while best[state][2] != -1:
-        _, _, previous_blank, direction = best[state]
+    _, _, previous_blank, direction = _lookup(best, state)
+    while previous_blank != -1:
         tile = _tile_at(state, previous_blank, width, mask)
         moves.append((tile, direction))
         state = _slide(state, tile, blank, previous_blank, width)
         blank = previous_blank
+        _, _, previous_blank, direction = _lookup(best, state)
     moves.reverse()
     return moves
 
@@ -139,7 +170,8 @@ def direct_path(board, blank, rows, cols, max_nodes):
 
 
 def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
-            walking=None, initial_ids=(0, 0), weight=None, cutoff=None, keep_candidate=False):
+            walking=None, initial_ids=(0, 0), weight=None, cutoff=None, keep_candidate=False, storage=None,
+            perimeter=None):
     n = rows * cols
     coordinates = [divmod(i, cols) for i in range(n)]
     neighbors = [
@@ -195,9 +227,15 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
 
     # Python int сохраняет точность для любых входных стоимостей.
     # best: (стоимость, ходы, предыдущая позиция пустой клетки, направление).
-    best = {start: (0, 0, -1, -1)}
+    best = _new_best(start, storage)
     first_cost = initial_cost + extra_cost
     first_steps = initial_steps + extra_steps
+    if perimeter is not None:
+        tail_cost, tail_steps = _tail_label(perimeter, start)
+        if tail_cost >= 0:
+            moves = _reconstruct(best, start, blank, width, mask)
+            _append_tail(perimeter, start, blank, width, mask, moves)
+            return SOLVED, moves, 0, tail_cost
     if weight is not None:
         first_cost *= weight
         first_steps *= weight
@@ -205,10 +243,16 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
     expanded = 0
     moves = _reconstruct(best, start, blank, width, mask)
     saved_goal = start
+    saved_blank = n - 1
+    saved_cost, saved_steps = -1, 0
     while queue:
         f_cost, f_steps, neg_depth, cost, state, packed_blank = heappop(queue)
         blank = packed_blank & _BLANK_MASK
-        best_cost, depth, previous_blank, _ = best[state]
+        terminal = False
+        if perimeter is not None:
+            terminal = bool(blank & _TERMINAL_BIT)
+            blank &= _TERMINAL_BIT - 1
+        best_cost, depth, previous_blank, _ = _lookup(best, state)
         if (cost, -neg_depth) != (best_cost, depth):
             continue
         if weight is not None:
@@ -216,8 +260,10 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
             f_steps = depth + (f_steps - depth) // weight
         if cutoff is not None and (f_cost, f_steps) >= cutoff:
             break
-        if f_steps == depth:
+        if f_steps == depth or terminal:
             moves = _reconstruct(best, state, blank, width, mask)
+            if perimeter is not None:
+                _append_tail(perimeter, state, blank, width, mask, moves)
             return SOLVED, moves, expanded, f_cost
         expanded += 1
         last_move_flags = (packed_blank >> _BLANK_BITS) & 3
@@ -239,13 +285,15 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
             tile = _tile_at(state, dest, width, mask)
             successor = _slide(state, tile, dest, blank, width)
             next_depth, next_cost = depth + 1, cost + costs[direction]
-            known_cost, known_depth, _, _ = best.get(successor, (-1, 0, -1, -1))
+            known_cost, known_depth, _, _ = _lookup(best, successor)
             if known_cost >= 0:
                 if (next_cost, next_depth) >= (known_cost, known_depth):
                     continue
-            elif cutoff is None and len(best) >= max_nodes:
+            elif cutoff is None and _count(best) >= max_nodes:
                 if keep_candidate and saved_goal != start:
-                    moves = _reconstruct(best, saved_goal, n - 1, width, mask)
+                    moves = _reconstruct(best, saved_goal, saved_blank, width, mask)
+                    if perimeter is not None:
+                        _append_tail(perimeter, saved_goal, saved_blank, width, mask, moves)
                 return NODE_LIMIT, moves, expanded, f_cost
 
             # Только сдвинутая фишка меняет своё манхэттенское расстояние.
@@ -286,21 +334,35 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
                 extra_steps, extra_cost = _walking_extra(next_projection, distances, pair_costs, next_bonus)
             estimated_cost = base_cost + pair_costs[axis] * extra + extra_cost
             estimated_steps = next_steps + extra_steps
+            has_tail = False
+            if perimeter is not None:
+                tail_cost, tail_steps = _tail_label(perimeter, successor)
+                has_tail = tail_cost >= 0
+                if has_tail:
+                    estimated_cost = next_cost + tail_cost
+                    estimated_steps = next_depth + tail_steps
+                    next_packed_blank |= _TERMINAL_BIT
             if cutoff is not None:
                 if (estimated_cost, estimated_steps) >= cutoff:
                     continue
-                if known_cost < 0 and len(best) >= max_nodes:
+                if known_cost < 0 and _count(best) >= max_nodes:
                     # f_cost извлечённого узла остаётся нижней границей:
                     # его ветвь ещё не просмотрена полностью.
                     if keep_candidate and saved_goal != start:
-                        moves = _reconstruct(best, saved_goal, n - 1, width, mask)
+                        moves = _reconstruct(best, saved_goal, saved_blank, width, mask)
+                        if perimeter is not None:
+                            _append_tail(perimeter, saved_goal, saved_blank, width, mask, moves)
                     return NODE_LIMIT, moves, expanded, f_cost
-            if keep_candidate and estimated_steps == next_depth:
-                saved_goal = successor
+            if keep_candidate and (estimated_steps == next_depth or has_tail):
+                if perimeter is None or saved_cost < 0 or (estimated_cost, estimated_steps) < (saved_cost, saved_steps):
+                    saved_goal, saved_blank = successor, dest
+                    saved_cost, saved_steps = estimated_cost, estimated_steps
             if weight is not None:
                 estimated_cost = next_cost + weight * (estimated_cost - next_cost)
                 estimated_steps = next_depth + weight * (estimated_steps - next_depth)
-            best[successor] = (next_cost, next_depth, blank, direction)
+            if storage is not None and known_cost < 0:
+                best = _reserve(best, max_nodes)
+            _save(best, successor, next_cost, next_depth, blank, direction)
             heappush(queue, (estimated_cost, estimated_steps, -next_depth,
                              next_cost, successor, next_packed_blank))
 

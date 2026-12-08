@@ -5,8 +5,11 @@ import numpy as np
 from numba import njit, types
 from numba.extending import overload, register_jitable
 
-from .search import (NODE_LIMIT, NOT_FOUND, SEED_WEIGHTS, SOLVED, _estimate_line, _line_detours, _reconstruct,
-                     _search, _slide, _tile_at, _walking_extra)
+from .compact import allocate_storage, grow_storage, slot_for
+from .perimeter import build_perimeter, perimeter_size
+from .search import (DIRECTIONS, NODE_LIMIT, NOT_FOUND, SEED_WEIGHTS, SOLVED, _append_tail, _count,
+                     _estimate_line, _line_detours, _lookup, _new_best, _reconstruct, _reserve, _save, _search,
+                     _slide, _tail_label, _tile_at, _walking_extra)
 from .walking import walking_ids, walking_table
 
 # В каждом 64-битном слове помещается 12 пятибитных номеров фишек.
@@ -66,6 +69,112 @@ def _estimate_line_overload(state, rows, cols, width, mask, axis, line, table):
 register_jitable(_line_detours)
 register_jitable(_reconstruct)
 register_jitable(inline="always")(_walking_extra)
+
+
+@overload(_new_best)
+def _new_best_overload(start, storage):
+    if isinstance(storage, types.NoneType):
+        return _new_best
+
+    def initialize(start, storage):
+        _save(storage, start, 0, 0, -1, -1)
+        return storage
+
+    return initialize
+
+
+@overload(_lookup)
+def _lookup_overload(best, state):
+    if isinstance(best, types.DictType):
+        return _lookup
+
+    def lookup(best, state):
+        slots, keys, costs, depths, parents, count = best
+        index = slots[slot_for(state, slots, keys)] - 1
+        if index < 0:
+            return -1, 0, -1, -1
+        parent = np.int64(parents[index])
+        return costs[index], np.int64(depths[index]), (parent >> 2) if parent != 255 else -1, parent & 3
+
+    return lookup
+
+
+@overload(_save)
+def _save_overload(best, state, cost, depth, parent_blank, direction):
+    if isinstance(best, types.DictType):
+        return _save
+
+    def save(best, state, cost, depth, parent_blank, direction):
+        slots, keys, costs, depths, parents, count = best
+        slot = slot_for(state, slots, keys)
+        index = slots[slot] - 1
+        if index < 0:
+            index = count[0]
+            count[0] += 1
+            slots[slot] = index + 1
+            keys[index] = state
+        costs[index], depths[index] = cost, depth
+        # Положение пустой клетки и направление занимают один байт.
+        parents[index] = ((parent_blank << 2) | direction) if parent_blank >= 0 else 255
+
+    return save
+
+
+@overload(_count)
+def _count_overload(best):
+    if isinstance(best, types.DictType):
+        return _count
+
+    def count(best):
+        return int(best[-1][0])
+
+    return count
+
+
+@overload(_reserve)
+def _reserve_overload(best, max_nodes):
+    if isinstance(best, types.DictType):
+        return _reserve
+
+    def reserve(best, max_nodes):
+        if best[-1][0] < len(best[1]):
+            return best
+        return grow_storage(best, max_nodes)
+
+    return reserve
+
+
+@overload(_tail_label, inline="always")
+def _tail_label_overload(perimeter, state):
+    if isinstance(perimeter, types.NoneType):
+        return _tail_label
+
+    def lookup(perimeter, state):
+        cost, steps, _ = perimeter.get(state, (-1, -1, -1))
+        return cost, steps
+
+    return lookup
+
+
+@overload(_append_tail)
+def _append_tail_overload(perimeter, state, blank, width, mask, moves):
+    if isinstance(perimeter, types.NoneType):
+        return _append_tail
+
+    def append(perimeter, state, blank, width, mask, moves):
+        direction = perimeter[state][2]
+        while direction >= 0:
+            dr, dc = DIRECTIONS[direction]
+            dest = blank - (dr * 4 + dc)
+            tile = _tile_at(state, dest, width, mask)
+            moves.append((tile, direction))
+            state = _slide(state, tile, dest, blank, width)
+            blank = dest
+            direction = perimeter[state][2]
+
+    return append
+
+
 _search_jit = njit(cache=True)(_search)
 _table_line_detours = njit(inline="always")(_line_detours)
 
@@ -116,22 +225,28 @@ def _walking_args(board):
     return (distances, transitions), walking_ids(board, index)
 
 
-def search_bounded_4x4(board, costs, max_nodes):
+def search_bounded_4x4(board, costs, max_nodes, *, compact=True, use_perimeter=False):
     """Ищет допустимый путь, затем доказывает его оптимальность или улучшает его."""
+    perimeter_limit = perimeter_size(max_nodes) if use_perimeter else 0
+    perimeter = build_perimeter(costs, perimeter_limit) if perimeter_limit else None
+    max_nodes -= perimeter_limit
     walking, ids = _walking_args(board)
     args = (_pack(board, 4), board.index(0), 4, 4, costs)
     tables = (4, np.uint64(15), _conflict_table_4x4(), walking, ids)
     seed_limit = min(max_nodes, 15_000)
     seed, cutoff, seed_expanded = [], None, 0
     for weight in SEED_WEIGHTS:
-        _, candidate, visited, _ = _search_jit(*args, seed_limit, *tables, weight, None, True)
+        _, candidate, visited, _ = _search_jit(*args, seed_limit, *tables, weight, None, True, None, perimeter)
         seed_expanded += visited
         if candidate:
             key = (sum(costs[d] for _, d in candidate), len(candidate))
             if cutoff is None or key < cutoff:
                 seed, cutoff = candidate, key
 
-    code, moves, expanded, lower_cost = _search_jit(*args, max_nodes, *tables, None, cutoff, True)
+    memory = None
+    if compact and 0 < max_nodes <= np.iinfo(np.int32).max:
+        memory = allocate_storage(min(max_nodes, 32_768))
+    code, moves, expanded, lower_cost = _search_jit(*args, max_nodes, *tables, None, cutoff, True, memory, perimeter)
     if cutoff is not None:
         if code == NOT_FOUND:
             return SOLVED, seed, expanded + seed_expanded, cutoff[0]
