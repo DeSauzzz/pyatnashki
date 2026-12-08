@@ -19,13 +19,18 @@ def construct_moves(board, rows, cols, costs):
     # Keep weighted table distances and intermediate scores comfortably
     # below the Numba kernels' int64 sentinel, including layer comparisons.
     # The caller scores the resulting moves with the original Python ints.
-    if not (vertical or horizontal) or max(vertical, horizontal) > 10**8:
+    weights_fit = max(vertical, horizontal) <= 10**8
+    if not (vertical or horizontal) or not weights_fit:
         vertical = horizontal = 1
 
-    initial = np.asarray(board, dtype=np.int32).copy()
+    initial = np.asarray(board, dtype=np.int32)
     tables, finishes = _triple_tables_for(vertical, horizontal)
-    codes = _triple_search(initial, rows, cols, tables, finishes,
+    codes = _triple_search(initial.copy(), rows, cols, tables, finishes,
                            vertical, horizontal, 2)
+    if rows * cols > 256 and weights_fit and codes.size >= 4:
+        from .route_polish import shorten_route
+
+        codes = shorten_route(initial, rows, cols, codes, vertical, horizontal)
     return [(code >> 2, code & 3) for code in codes.tolist()]
 
 
