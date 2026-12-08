@@ -1,4 +1,4 @@
-"""Точный A* с приоритетом по числу ходов, затем по стоимости."""
+"""Точный A* с приоритетом по стоимости, затем по числу ходов."""
 from heapq import heappop, heappush
 from sys import maxsize
 
@@ -50,7 +50,7 @@ def _estimate_line(state, rows, cols, width, mask, axis, line, table):
 
 
 def shortest_path(board, rows, cols, costs, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB):
-    """Ищет кратчайший путь на поле, для которого уже проверена разрешимость."""
+    """Ищет самый дешёвый путь, при равной цене выбирает кратчайший."""
     if pdb not in PDB_CHOICES:
         raise ValueError(f"неизвестное разбиение PDB {pdb!r}")
     n = len(board)
@@ -71,9 +71,9 @@ def shortest_path(board, rows, cols, costs, max_nodes, *, ida_workers=1, pdb=DEF
     # Промежуточная стоимость включает путь и оценку оставшихся ходов.
     cost_bound = (max(1, max_nodes) + n * (rows + cols + 4)) * max(costs)
     if n <= 24 and 0 <= max_nodes <= maxsize and cost_bound <= maxsize:
-        # При фиксированной длине пути и конечном положении пустой клетки
-        # разность ходов каждой противоположной пары фиксирована. Если
-        # суммы цен обеих пар равны, цена всех кратчайших путей одинакова.
+        # Начало и цель фиксируют разность ходов в каждой противоположной
+        # паре. При равных суммах цен стоимость зависит только от длины
+        # и не убывает с ней, поэтому кратчайший путь решает обе задачи.
         if rows == cols == 4 and costs[0] + costs[1] == costs[2] + costs[3]:
             from .ida_pdb import search_hybrid
 
@@ -130,18 +130,17 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None)
     bonus = int(initial_steps > 0 and detour_count == 0 and last_move_flags == 3)
     packed_blank = blank | (last_move_flags << _BLANK_BITS) | (detour_count << _DETOUR_SHIFT)
 
-    # При равном числе ходов та же оценка учитывает стоимость обязательных
-    # перемещений. Python int сохраняет точность для любых входных стоимостей.
-    # best: (ходы, стоимость, предыдущая позиция пустой клетки, направление).
+    # Python int сохраняет точность для любых входных стоимостей.
+    # best: (стоимость, ходы, предыдущая позиция пустой клетки, направление).
     best = {start: (0, 0, -1, -1)}
-    queue = [(initial_steps + 2 * bonus, initial_cost + cheapest_pair * bonus, 0, 0, start, packed_blank)]
+    queue = [(initial_cost + cheapest_pair * bonus, initial_steps + 2 * bonus, 0, 0, start, packed_blank)]
     expanded = 0
     moves = []
     while queue:
-        f_steps, f_cost, neg_depth, cost, state, packed_blank = heappop(queue)
+        f_cost, f_steps, neg_depth, cost, state, packed_blank = heappop(queue)
         blank = packed_blank & _BLANK_MASK
-        depth, best_cost, previous_blank, _ = best[state]
-        if (-neg_depth, cost) != (depth, best_cost):
+        best_cost, depth, previous_blank, _ = best[state]
+        if (cost, -neg_depth) != (best_cost, depth):
             continue
         if f_steps == depth:
             while best[state][2] != -1:
@@ -165,9 +164,9 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None)
             tile = _tile_at(state, dest, width, mask)
             successor = _slide(state, tile, dest, blank, width)
             next_depth, next_cost = depth + 1, cost + costs[direction]
-            known_depth, known_cost, _, _ = best.get(successor, (-1, 0, -1, -1))
-            if known_depth >= 0:
-                if (next_depth, next_cost) >= (known_depth, known_cost):
+            known_cost, known_depth, _, _ = best.get(successor, (-1, 0, -1, -1))
+            if known_cost >= 0:
+                if (next_cost, next_depth) >= (known_cost, known_depth):
                     continue
             elif len(best) >= max_nodes:
                 return NODE_LIMIT, moves, expanded
@@ -198,9 +197,9 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None)
             next_packed_blank = dest | (next_flags << _BLANK_BITS) | (next_detours << _DETOUR_SHIFT)
             next_steps = base_steps + 2 * extra
             next_bonus = int(next_steps > next_depth and next_detours == 0 and next_flags == 3)
-            best[successor] = (next_depth, next_cost, blank, direction)
-            heappush(queue, (next_steps + 2 * next_bonus,
-                             base_cost + pair_costs[axis] * extra + cheapest_pair * next_bonus,
+            best[successor] = (next_cost, next_depth, blank, direction)
+            heappush(queue, (base_cost + pair_costs[axis] * extra + cheapest_pair * next_bonus,
+                             next_steps + 2 * next_bonus,
                              -next_depth, next_cost, successor, next_packed_blank))
 
     return NOT_FOUND, moves, expanded

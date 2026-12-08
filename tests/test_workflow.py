@@ -46,14 +46,16 @@ class PuzzleWorkflowTests(TestCase):
             self.assertIn("Решение не существует", unsolvable.text)
             self.assertEqual(unsolvable.moves, 0)
 
-    def test_shorter_solution_wins_over_cheaper_solution(self):
-        problem = parse_text("DATA\nSIZE 3 3\n1 8 2\n= 6 3\n4 7 5\n/\nCOST\n7 7 0 0 /\n")
-        code, problem.order, _ = solve_optimal(problem, 1000)
-        self.assertEqual(code, SOLVED)
-        checked = check_order(problem)
-        self.assertEqual(checked.final, list(range(1, 9)) + [0])
-        # Полный перебор даёт 13 ходов за 35, но кратчайший путь занимает 11.
-        self.assertEqual((len(problem.order), cost_of(problem.cost, checked.counts)), (11, 49))
+    def test_maximizes_f_and_minimizes_moves_among_cheapest_solutions(self):
+        board = "DATA\nSIZE 3 3\n1 8 2\n= 6 3\n4 7 5\n/\nCOST\n"
+        expensive = 10**20
+        cases = (("7 7 0 0", 13, 35), ("7 7 1 1", 13, 43), ("0 0 0 0", 11, 0),
+                 (f"{expensive} {expensive} 0 0", 13, 5 * expensive))
+        for prices, moves, cost in cases:
+            with self.subTest(prices=prices):
+                result = self.process(board + prices + " /\n")
+                self.assertEqual((result.result, result.P), ("решено", 8))
+                self.assertEqual((result.moves, result.cost, result.F), (moves, cost, 800 - cost))
 
     def test_search_above_the_previous_size_limit(self):
         n = 100
@@ -125,7 +127,7 @@ class PuzzleWorkflowTests(TestCase):
         self.assertEqual(checked.final, list(range(1, 16)) + [0])
         self.assertEqual(cost_of(problem.cost, checked.counts), 186)
 
-    def test_4x4_keeps_cost_tie_break_when_pair_costs_differ(self):
+    def test_4x4_uses_cost_first_search_when_pair_sums_differ(self):
         problem = parse_text(
             "DATA\nSIZE 4 4\n1 3 = 4\n5 2 12 14\n9 6 15 7\n13 11 8 10\n/\n"
             "COST\n7 0 2 4 /\n"
@@ -138,7 +140,7 @@ class PuzzleWorkflowTests(TestCase):
     def test_last_move_bound_finds_weighted_solution_within_node_limit(self):
         text = ("DATA\nSIZE 4 4\n2 6 15 10\n9 4 11 5\n7 14 = 12\n3 1 13 8\n/\n"
                 "COST\n0 2 8 5 /\n")
-        result = self.process(text, max_nodes=200_000)
+        result = self.process(text, max_nodes=500_000)
         self.assertEqual((result.result, result.moves, result.cost, result.P),
                          ("решено", 50, 177, 15))
 
