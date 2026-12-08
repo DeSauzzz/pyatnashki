@@ -1,8 +1,8 @@
 """Сверка решателя с независимым полным перебором (Дейкстра) на случайных полях.
 
 Запуск из корня проекта: python tools/verify_optimality.py [число позиций на размер]
-Проверяется: критерий разрешимости, корректность ходов, достижение конечного
-расположения, минимальность числа ходов и (при равном числе ходов) стоимости."""
+Проверяются разрешимость, корректность ходов, достижение целевого поля,
+минимальная стоимость и кратчайшая длина среди равноценных решений."""
 import heapq
 import os
 import random
@@ -22,8 +22,8 @@ def brute_force(N, M, board, cost):
     dist = {start: (0, 0)}
     pq = [(0, 0, start)]
     while pq:
-        m, c, s = heapq.heappop(pq)
-        if dist[s] < (m, c):
+        c, m, s = heapq.heappop(pq)
+        if dist[s] < (c, m):
             continue
         if s == goal:
             return m, c
@@ -35,7 +35,7 @@ def brute_force(N, M, board, cost):
             t = list(s)
             t[b], t[j] = t[j], 0
             t = tuple(t)
-            nd = (m + 1, c + cost[d])
+            nd = (c + cost[d], m + 1)
             if t not in dist or nd < dist[t]:
                 dist[t] = nd
                 heapq.heappush(pq, (nd[0], nd[1], t))
