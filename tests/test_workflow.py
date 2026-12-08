@@ -160,6 +160,40 @@ class PuzzleWorkflowTests(TestCase):
         self.assertGreaterEqual(upper, exact.F)
         self.assertIn(f"разрыв до максимума не более {upper - limited.F}", limited.text)
 
+    def test_compact_storage_preserves_labels_when_it_grows(self):
+        from pyatnashki.search_numba import search_bounded_4x4
+
+        problem = parse_text("DATA\nSIZE 4 4\n6 10 4 13\n2 8 1 15\n3 12 = 9\n14 7 5 11\n/\nCOST\n7 0 2 4 /\n")
+        args = problem.board, tuple(problem.cost), 50_000
+        self.assertEqual(search_bounded_4x4(*args), search_bounded_4x4(*args, compact=False))
+
+    def test_perimeter_uses_forward_tariffs_in_reverse_search(self):
+        text = ("DATA\nSIZE 4 4\n1 2 3 4\n5 6 7 8\n9 10 = 11\n13 14 15 12\n/\n"
+                "COST\n7 1 2 8 /\n")
+        result = self.process(text, max_nodes=5000, perimeter=True)
+        self.assertEqual((result.result, result.cost, result.moves, result.F), ("решено", 9, 2, 1491))
+        self.assertEqual(result.detail, "раскрыто узлов 0")
+        self.assertEqual(check_order(parse_text(result.text)).code, 0)
+
+    def test_perimeter_improves_score_under_the_same_limit(self):
+        text = ("DATA\nSIZE 4 4\n13 15 12 14\n7 10 = 9\n4 8 5 6\n11 2 1 3\n/\n"
+                "COST\n0 2 8 5 /\n")
+        original = self.process(text, max_nodes=500_000, best_effort=True)
+        result = self.process(text, max_nodes=500_000, perimeter=True)
+        self.assertGreater(result.F, original.F)
+        self.assertGreaterEqual(result.F, 1277)
+        self.assertEqual(check_order(parse_text(result.text)).code, 0)
+
+    def test_free_axis_can_prove_the_score_before_the_minimum_moves(self):
+        text = ("DATA\nSIZE 4 4\n2 6 9 8\n3 14 = 5\n12 4 10 1\n7 11 15 13\n/\n"
+                "COST\n5 5 0 0 /\n")
+        limited = self.process(text, max_nodes=500_000, best_effort=True)
+        self.assertEqual((limited.result, limited.cost, limited.F), ("найдено при лимите поиска", 110, 1390))
+        self.assertIn("максимум F доказан", limited.detail)
+        self.assertEqual(check_order(parse_text(limited.text)).code, 0)
+        exact = self.process(text, max_nodes=2_000_000, best_effort=True)
+        self.assertEqual((exact.result, exact.moves, exact.F), ("решено", 59, limited.F))
+
     def test_parallel_ida_keeps_optimal_length_and_node_limit(self):
         from numba import config, get_num_threads
         from pyatnashki.ida_parallel import search_parallel
