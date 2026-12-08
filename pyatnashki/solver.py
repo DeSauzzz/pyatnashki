@@ -46,7 +46,7 @@ def solve_optimal(prob: Problem, max_nodes: int, *, ida_workers=1, pdb=DEFAULT_P
                          ida_workers=ida_workers, pdb=pdb)
 
 
-def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perimeter=False):
+def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perimeter=False, weighted_pdb=False):
     """К результату поиска добавляет нижнюю границу стоимости при остановке."""
     costs = tuple(prob.cost)
     if (prob.N != 4 or prob.M != 4 or costs[0] + costs[1] == costs[2] + costs[3]
@@ -61,7 +61,8 @@ def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perime
 
     from .search_numba import search_bounded_4x4
 
-    result = search_bounded_4x4(prob.board, costs, max_nodes, use_perimeter=perimeter)
+    result = search_bounded_4x4(prob.board, costs, max_nodes, use_perimeter=perimeter,
+                              use_weighted_pdb=weighted_pdb)
     if result[0] != NODE_LIMIT:
         return result
     if min(costs[0] + costs[1], costs[2] + costs[3]) == 0:

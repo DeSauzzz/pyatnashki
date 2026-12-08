@@ -9,7 +9,8 @@ from .beam import beam_path
 from .compact import allocate_storage, grow_storage, slot_for
 from .perimeter import build_perimeter, perimeter_size
 from .search import (DIRECTIONS, NODE_LIMIT, NOT_FOUND, SEED_WEIGHTS, SOLVED, _append_tail, _count,
-                     _estimate_line, _line_detours, _lookup, _new_best, _reconstruct, _reserve, _save, _search,
+                     _directional_cost, _estimate_line, _line_detours, _lookup, _new_best, _pdb_slide,
+                     _pdb_start_cost, _queue_entry, _queue_metadata, _reconstruct, _reserve, _save, _search,
                      _slide, _tail_label, _tile_at, _walking_extra)
 from .walking import walking_ids, walking_table
 
@@ -70,6 +71,61 @@ def _estimate_line_overload(state, rows, cols, width, mask, axis, line, table):
 register_jitable(_line_detours)
 register_jitable(_reconstruct)
 register_jitable(inline="always")(_walking_extra)
+register_jitable(inline="always")(_directional_cost)
+
+
+@overload(_queue_entry, inline="always")
+def _queue_entry_overload(priority, steps, neg_depth, cost, state, blank, base_cost, key, projection_cost, weighted_pdb):
+    if isinstance(weighted_pdb, types.NoneType):
+        return _queue_entry
+
+    def entry(priority, steps, neg_depth, cost, state, blank, base_cost, key, projection_cost, weighted_pdb):
+        return priority, steps, neg_depth, cost, state, blank, base_cost, key, projection_cost
+
+    return entry
+
+
+@overload(_queue_metadata, inline="always")
+def _queue_metadata_overload(entry):
+    if len(entry) == 6:
+        return _queue_metadata
+
+    def metadata(entry):
+        return entry[6], entry[7], entry[8]
+
+    return metadata
+
+
+@overload(_pdb_start_cost, inline="always")
+def _pdb_start_cost_overload(weighted_pdb, key):
+    if isinstance(weighted_pdb, types.NoneType):
+        return _pdb_start_cost
+
+    def cost(weighted_pdb, key):
+        tables, _ = weighted_pdb
+        result = 0
+        for group in range(4):
+            result += tables[group, (key >> (16 * group)) & np.uint64(65535)]
+        return result
+
+    return cost
+
+
+@overload(_pdb_slide, inline="always")
+def _pdb_slide_overload(weighted_pdb, key, projection_cost, tile, origin, dest):
+    if isinstance(weighted_pdb, types.NoneType):
+        return _pdb_slide
+
+    def slide(weighted_pdb, key, projection_cost, tile, origin, dest):
+        tables, shifts = weighted_pdb
+        shift = np.int64(shifts[tile])
+        group = shift // 16
+        successor = key ^ (np.uint64(origin ^ dest) << shift)
+        old = (key >> (16 * group)) & np.uint64(65535)
+        new = (successor >> (16 * group)) & np.uint64(65535)
+        return successor, projection_cost + tables[group, new] - tables[group, old]
+
+    return slide
 
 
 @overload(_new_best)
@@ -226,7 +282,8 @@ def _walking_args(board):
     return (distances, transitions), walking_ids(board, index)
 
 
-def search_bounded_4x4(board, costs, max_nodes, *, compact=True, use_perimeter=False, use_beam=True):
+def search_bounded_4x4(board, costs, max_nodes, *, compact=True, use_perimeter=False, use_beam=True,
+                       use_weighted_pdb=False):
     """Ищет допустимый путь, затем доказывает его оптимальность или улучшает его."""
     perimeter_limit = perimeter_size(max_nodes) if use_perimeter else 0
     perimeter = build_perimeter(costs, perimeter_limit) if perimeter_limit else None
@@ -254,7 +311,14 @@ def search_bounded_4x4(board, costs, max_nodes, *, compact=True, use_perimeter=F
     memory = None
     if compact and 0 < max_nodes <= np.iinfo(np.int32).max:
         memory = allocate_storage(min(max_nodes, 32_768))
-    code, moves, expanded, lower_cost = _search_jit(*args, max_nodes, *tables, None, cutoff, True, memory, perimeter)
+    if use_weighted_pdb:
+        from .weighted_pdb import prepare_weighted_pdb
+
+        weighted_pdb, key = prepare_weighted_pdb(board, costs)
+        code, moves, expanded, lower_cost = _search_jit(*args, max_nodes, *tables, None, cutoff, True, memory,
+                                                       perimeter, weighted_pdb, key)
+    else:
+        code, moves, expanded, lower_cost = _search_jit(*args, max_nodes, *tables, None, cutoff, True, memory, perimeter)
     if cutoff is not None:
         if code == NOT_FOUND:
             return SOLVED, seed, expanded + seed_expanded, cutoff[0]

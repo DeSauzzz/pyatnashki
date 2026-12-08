@@ -105,6 +105,30 @@ def _append_tail(perimeter, state, blank, width, mask, moves):
     pass
 
 
+def _queue_entry(priority, steps, neg_depth, cost, state, blank, base_cost, key, projection_cost, weighted_pdb):
+    return priority, steps, neg_depth, cost, state, blank
+
+
+def _queue_metadata(entry):
+    return entry[0], 0, 0
+
+
+def _pdb_start_cost(weighted_pdb, key):
+    return 0
+
+
+def _pdb_slide(weighted_pdb, key, projection_cost, tile, origin, dest):
+    return key, projection_cost
+
+
+def _directional_cost(projection_cost, blank, costs):
+    # Сумма разностей противоположных ходов задаётся смещением пустой
+    # клетки. В PDB учитывается удвоенная цена без этого слагаемого.
+    row, col = divmod(blank, 4)
+    offset = (row - 3) * (costs[1] - costs[0]) + (col - 3) * (costs[3] - costs[2])
+    return (projection_cost + offset) // 2
+
+
 def _reconstruct(best, state, blank, width, mask):
     moves = []
     _, _, previous_blank, direction = _lookup(best, state)
@@ -171,7 +195,7 @@ def direct_path(board, blank, rows, cols, max_nodes):
 
 def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
             walking=None, initial_ids=(0, 0), weight=None, cutoff=None, keep_candidate=False, storage=None,
-            perimeter=None):
+            perimeter=None, weighted_pdb=None, pdb_key=0):
     n = rows * cols
     coordinates = [divmod(i, cols) for i in range(n)]
     neighbors = [
@@ -239,14 +263,21 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
     if weight is not None:
         first_cost *= weight
         first_steps *= weight
-    queue = [(first_cost, first_steps, 0, 0, start, packed_blank)]
+    projection_cost = _pdb_start_cost(weighted_pdb, pdb_key)
+    priority = first_cost
+    if weighted_pdb is not None:
+        priority = max(priority, _directional_cost(projection_cost, blank, costs))
+    queue = [_queue_entry(priority, first_steps, 0, 0, start, packed_blank,
+                          first_cost, pdb_key, projection_cost, weighted_pdb)]
     expanded = 0
     moves = _reconstruct(best, start, blank, width, mask)
     saved_goal = start
     saved_blank = n - 1
     saved_cost, saved_steps = -1, 0
     while queue:
-        f_cost, f_steps, neg_depth, cost, state, packed_blank = heappop(queue)
+        entry = heappop(queue)
+        priority, f_steps, neg_depth, cost, state, packed_blank = entry[:6]
+        f_cost, pdb_key, projection_cost = _queue_metadata(entry)
         blank = packed_blank & _BLANK_MASK
         terminal = False
         if perimeter is not None:
@@ -258,7 +289,8 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
         if weight is not None:
             f_cost = cost + (f_cost - cost) // weight
             f_steps = depth + (f_steps - depth) // weight
-        if cutoff is not None and (f_cost, f_steps) >= cutoff:
+            priority = f_cost
+        if cutoff is not None and (priority, f_steps) >= cutoff:
             break
         if f_steps == depth or terminal:
             moves = _reconstruct(best, state, blank, width, mask)
@@ -294,7 +326,7 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
                     moves = _reconstruct(best, saved_goal, saved_blank, width, mask)
                     if perimeter is not None:
                         _append_tail(perimeter, saved_goal, saved_blank, width, mask, moves)
-                return NODE_LIMIT, moves, expanded, f_cost
+                return NODE_LIMIT, moves, expanded, priority
 
             # Только сдвинутая фишка меняет своё манхэттенское расстояние.
             axis = direction // 2
@@ -342,8 +374,12 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
                     estimated_cost = next_cost + tail_cost
                     estimated_steps = next_depth + tail_steps
                     next_packed_blank |= _TERMINAL_BIT
+            next_key, next_projection_cost = _pdb_slide(weighted_pdb, pdb_key, projection_cost, tile, dest, blank)
+            next_priority = estimated_cost
+            if weighted_pdb is not None:
+                next_priority = max(next_priority, next_cost + _directional_cost(next_projection_cost, dest, costs))
             if cutoff is not None:
-                if (estimated_cost, estimated_steps) >= cutoff:
+                if (next_priority, estimated_steps) >= cutoff:
                     continue
                 if known_cost < 0 and _count(best) >= max_nodes:
                     # f_cost извлечённого узла остаётся нижней границей:
@@ -352,7 +388,7 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
                         moves = _reconstruct(best, saved_goal, saved_blank, width, mask)
                         if perimeter is not None:
                             _append_tail(perimeter, saved_goal, saved_blank, width, mask, moves)
-                    return NODE_LIMIT, moves, expanded, f_cost
+                    return NODE_LIMIT, moves, expanded, priority
             if keep_candidate and (estimated_steps == next_depth or has_tail):
                 if perimeter is None or saved_cost < 0 or (estimated_cost, estimated_steps) < (saved_cost, saved_steps):
                     saved_goal, saved_blank = successor, dest
@@ -360,10 +396,11 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
             if weight is not None:
                 estimated_cost = next_cost + weight * (estimated_cost - next_cost)
                 estimated_steps = next_depth + weight * (estimated_steps - next_depth)
+                next_priority = estimated_cost
             if storage is not None and known_cost < 0:
                 best = _reserve(best, max_nodes)
             _save(best, successor, next_cost, next_depth, blank, direction)
-            heappush(queue, (estimated_cost, estimated_steps, -next_depth,
-                             next_cost, successor, next_packed_blank))
+            heappush(queue, _queue_entry(next_priority, estimated_steps, -next_depth, next_cost, successor,
+                                        next_packed_blank, estimated_cost, next_key, next_projection_cost, weighted_pdb))
 
     return NOT_FOUND, moves, expanded, 0
