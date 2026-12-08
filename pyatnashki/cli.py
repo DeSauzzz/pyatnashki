@@ -24,6 +24,8 @@ def main(argv=None):
     ap.add_argument("input", help="файл теста или папка с тестами (*.txt)")
     ap.add_argument("-o", "--outdir", help="папка результатов (по умолчанию results рядом с входом)")
     ap.add_argument("--max-nodes", type=int, default=DEFAULT_MAX_NODES)
+    ap.add_argument("--best-effort", action="store_true",
+                    help="сохранить допустимое решение при лимите поиска на 4 × 4 с разными тарифами по осям")
     ap.add_argument("--ida-workers", type=int, default=1,
                     help="число потоков IDA* для сложных полей 4 × 4 (по умолчанию 1)")
     ap.add_argument("--pdb", choices=PDB_CHOICES, default=DEFAULT_PDB,
@@ -44,7 +46,8 @@ def main(argv=None):
     results, t_all = [], time.perf_counter()
     for path in files:
         try:
-            res = process_file(path, args.max_nodes, ida_workers=args.ida_workers, pdb=args.pdb)
+            res = process_file(path, args.max_nodes, ida_workers=args.ida_workers, pdb=args.pdb,
+                               best_effort=args.best_effort)
         except PDBCacheError as error:
             ap.exit(2, f"{ap.prog}: {error}\n")
         name = os.path.splitext(os.path.basename(path))[0] + "_result.txt"

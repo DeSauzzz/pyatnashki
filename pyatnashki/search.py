@@ -7,6 +7,7 @@ from .config import DEFAULT_PDB, MAX_SIDE, PDB_CHOICES
 # Смещения фишки в порядке U, D, L, R. Обратное направление: d ^ 1.
 DIRECTIONS = ((-1, 0), (1, 0), (0, -1), (0, 1))
 SOLVED, NODE_LIMIT, NOT_FOUND = range(3)
+SEED_WEIGHTS = (2, 3)
 
 # В последнем поле записи очереди храним координату пустой клетки,
 # два признака ограничений последнего хода и число выходов из линий.
@@ -74,28 +75,29 @@ def _walking_extra(projection, distances, pair_costs, bonus):
     return 2 * bonus, min(pair_costs) * bonus
 
 
+def _reconstruct(best, state, blank, width, mask):
+    moves = []
+    while best[state][2] != -1:
+        _, _, previous_blank, direction = best[state]
+        tile = _tile_at(state, previous_blank, width, mask)
+        moves.append((tile, direction))
+        state = _slide(state, tile, blank, previous_blank, width)
+        blank = previous_blank
+    moves.reverse()
+    return moves
+
+
 def shortest_path(board, rows, cols, costs, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB):
     """Ищет самый дешёвый путь, при равной цене выбирает кратчайший."""
     if pdb not in PDB_CHOICES:
         raise ValueError(f"неизвестное разбиение PDB {pdb!r}")
     n = len(board)
     blank = board.index(0)
-    if rows == 1 or cols == 1:
-        direction = 2 if rows == 1 else 0
-        return SOLVED, [(board[i], direction) for i in range(blank + 1, n)], 0
+    direct = direct_path(board, blank, rows, cols, max_nodes)
+    if direct is not None:
+        return direct
 
-    goal_blank = n - 1
-    if blank == goal_blank and all(board[i] == i + 1 for i in range(goal_blank)):
-        return SOLVED, [], 0
-    if (max_nodes >= 2 and blank in (goal_blank - 1, goal_blank - cols)
-            and board[goal_blank] == goal_blank
-            and all(i == blank or board[i] == i + 1 for i in range(goal_blank))):
-        direction = 2 if blank == goal_blank - 1 else 0
-        return SOLVED, [(goal_blank, direction)], 1
-
-    # Промежуточная стоимость включает путь и оценку оставшихся ходов.
-    cost_bound = (max(1, max_nodes) + n * (rows + cols + 4)) * max(costs)
-    if n <= 24 and 0 <= max_nodes <= maxsize and cost_bound <= maxsize:
+    if n <= 24 and 0 <= max_nodes <= maxsize and cost_bound(rows, cols, max_nodes, costs) <= maxsize:
         # Начало и цель фиксируют разность ходов в каждой противоположной
         # паре. При равных суммах цен стоимость зависит только от длины
         # и не убывает с ней, поэтому кратчайший путь решает обе задачи.
@@ -111,11 +113,33 @@ def shortest_path(board, rows, cols, costs, max_nodes, *, ida_workers=1, pdb=DEF
     width = 8 if n <= 256 else 16
     data = b"".join(tile.to_bytes(width // 8, "little") for tile in board)
     start = int.from_bytes(data, "little")
-    return _search(start, blank, rows, cols, tuple(costs), max_nodes, width, (1 << width) - 1)
+    return _search(start, blank, rows, cols, tuple(costs), max_nodes, width, (1 << width) - 1)[:3]
+
+
+def cost_bound(rows, cols, max_nodes, costs):
+    # Промежуточная стоимость включает путь и оценку оставшихся ходов.
+    return (max(1, max_nodes) + rows * cols * (rows + cols + 4)) * max(costs)
+
+
+def direct_path(board, blank, rows, cols, max_nodes):
+    n = len(board)
+    if rows == 1 or cols == 1:
+        direction = 2 if rows == 1 else 0
+        return SOLVED, [(board[i], direction) for i in range(blank + 1, n)], 0
+
+    goal_blank = n - 1
+    if blank == goal_blank and all(board[i] == i + 1 for i in range(goal_blank)):
+        return SOLVED, [], 0
+    if (max_nodes >= 2 and blank in (goal_blank - 1, goal_blank - cols)
+            and board[goal_blank] == goal_blank
+            and all(i == blank or board[i] == i + 1 for i in range(goal_blank))):
+        direction = 2 if blank == goal_blank - 1 else 0
+        return SOLVED, [(goal_blank, direction)], 1
+    return None
 
 
 def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
-            walking=None, initial_ids=(0, 0)):
+            walking=None, initial_ids=(0, 0), weight=None, cutoff=None, keep_candidate=False):
     n = rows * cols
     coordinates = [divmod(i, cols) for i in range(n)]
     neighbors = [
@@ -172,24 +196,29 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
     # Python int сохраняет точность для любых входных стоимостей.
     # best: (стоимость, ходы, предыдущая позиция пустой клетки, направление).
     best = {start: (0, 0, -1, -1)}
-    queue = [(initial_cost + extra_cost, initial_steps + extra_steps, 0, 0, start, packed_blank)]
+    first_cost = initial_cost + extra_cost
+    first_steps = initial_steps + extra_steps
+    if weight is not None:
+        first_cost *= weight
+        first_steps *= weight
+    queue = [(first_cost, first_steps, 0, 0, start, packed_blank)]
     expanded = 0
-    moves = []
+    moves = _reconstruct(best, start, blank, width, mask)
+    saved_goal = start
     while queue:
         f_cost, f_steps, neg_depth, cost, state, packed_blank = heappop(queue)
         blank = packed_blank & _BLANK_MASK
         best_cost, depth, previous_blank, _ = best[state]
         if (cost, -neg_depth) != (best_cost, depth):
             continue
+        if weight is not None:
+            f_cost = cost + (f_cost - cost) // weight
+            f_steps = depth + (f_steps - depth) // weight
+        if cutoff is not None and (f_cost, f_steps) >= cutoff:
+            break
         if f_steps == depth:
-            while best[state][2] != -1:
-                _, _, previous_blank, direction = best[state]
-                tile = _tile_at(state, previous_blank, width, mask)
-                moves.append((tile, direction))
-                state = _slide(state, tile, blank, previous_blank, width)
-                blank = previous_blank
-            moves.reverse()
-            return SOLVED, moves, expanded
+            moves = _reconstruct(best, state, blank, width, mask)
+            return SOLVED, moves, expanded, f_cost
         expanded += 1
         last_move_flags = (packed_blank >> _BLANK_BITS) & 3
         if walking is not None:
@@ -214,8 +243,10 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
             if known_cost >= 0:
                 if (next_cost, next_depth) >= (known_cost, known_depth):
                     continue
-            elif len(best) >= max_nodes:
-                return NODE_LIMIT, moves, expanded
+            elif cutoff is None and len(best) >= max_nodes:
+                if keep_candidate and saved_goal != start:
+                    moves = _reconstruct(best, saved_goal, n - 1, width, mask)
+                return NODE_LIMIT, moves, expanded, f_cost
 
             # Только сдвинутая фишка меняет своё манхэттенское расстояние.
             axis = direction // 2
@@ -253,9 +284,24 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
                 next_projection += (2 * extra - 1) << steps_shift
                 next_packed_blank |= next_projection << _WALK_SHIFT
                 extra_steps, extra_cost = _walking_extra(next_projection, distances, pair_costs, next_bonus)
+            estimated_cost = base_cost + pair_costs[axis] * extra + extra_cost
+            estimated_steps = next_steps + extra_steps
+            if cutoff is not None:
+                if (estimated_cost, estimated_steps) >= cutoff:
+                    continue
+                if known_cost < 0 and len(best) >= max_nodes:
+                    # f_cost извлечённого узла остаётся нижней границей:
+                    # его ветвь ещё не просмотрена полностью.
+                    if keep_candidate and saved_goal != start:
+                        moves = _reconstruct(best, saved_goal, n - 1, width, mask)
+                    return NODE_LIMIT, moves, expanded, f_cost
+            if keep_candidate and estimated_steps == next_depth:
+                saved_goal = successor
+            if weight is not None:
+                estimated_cost = next_cost + weight * (estimated_cost - next_cost)
+                estimated_steps = next_depth + weight * (estimated_steps - next_depth)
             best[successor] = (next_cost, next_depth, blank, direction)
-            heappush(queue, (base_cost + pair_costs[axis] * extra + extra_cost,
-                             next_steps + extra_steps,
-                             -next_depth, next_cost, successor, next_packed_blank))
+            heappush(queue, (estimated_cost, estimated_steps, -next_depth,
+                             next_cost, successor, next_packed_blank))
 
-    return NOT_FOUND, moves, expanded
+    return NOT_FOUND, moves, expanded, 0

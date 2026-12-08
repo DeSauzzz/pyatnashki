@@ -3,10 +3,10 @@ import os
 import time
 
 from . import output
-from .config import DEFAULT_PDB
+from .config import DEFAULT_PDB, TILE_SCORE
 from .model import TestResult
 from .parsing import FormatError, parse_file
-from .solver import NODE_LIMIT, NOT_FOUND, is_solvable, solve_optimal
+from .solver import NODE_LIMIT, NOT_FOUND, is_solvable, solve_best_effort, solve_optimal
 from .validator import validate_order
 
 
@@ -31,11 +31,15 @@ def _check_mode(prob, res):
         res.detail = " | ".join(filter(None, (res.detail, output.no_solution().strip())))
 
 
-def _solve_mode(prob, res, max_nodes, ida_workers, pdb):
-    code, moves, expanded = solve_optimal(prob, max_nodes, ida_workers=ida_workers, pdb=pdb)
+def _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort):
+    lower_cost = None
+    if best_effort:
+        code, moves, expanded, lower_cost = solve_best_effort(prob, max_nodes, ida_workers=ida_workers, pdb=pdb)
+    else:
+        code, moves, expanded = solve_optimal(prob, max_nodes, ida_workers=ida_workers, pdb=pdb)
     if code == NOT_FOUND:
         res.result, res.text = "нет решения", output.no_solution()
-    elif code == NODE_LIMIT:
+    elif code == NODE_LIMIT and not moves:
         res.result, res.detail = "превышен лимит узлов", f"лимит {max_nodes}"
         res.text = output.node_limit(max_nodes)
     else:
@@ -49,9 +53,17 @@ def _solve_mode(prob, res, max_nodes, ida_workers, pdb):
         res.result, res.moves, res.cost, res.P, res.F = "решено", len(moves), st.cost, st.P, st.F
         res.detail = f"раскрыто узлов {expanded}"
         res.text = output.solution(prob, moves, st)
+        if code == NODE_LIMIT:
+            upper_f = TILE_SCORE * st.P - lower_cost
+            gap = upper_f - st.F
+            proof = ("максимум F доказан, минимальное число ходов ещё не подтверждено" if gap == 0 else
+                     f"верхняя оценка F = {upper_f}, разрыв до максимума не более {gap}")
+            res.result = "найдено при лимите поиска"
+            res.detail = f"лимит {max_nodes}, {proof}"
+            res.text += f"-- При лимите поиска {max_nodes} {proof}.\n"
 
 
-def process_file(path, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB):
+def process_file(path, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, best_effort=False):
     """Возвращает TestResult; текст файла результата - в поле text."""
     t0 = time.perf_counter()
     res = TestResult(test=os.path.basename(path))
@@ -64,6 +76,6 @@ def process_file(path, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB):
         if prob.order is not None:
             _check_mode(prob, res)
         else:
-            _solve_mode(prob, res, max_nodes, ida_workers, pdb)
+            _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort)
     res.time = f"{time.perf_counter() - t0:.3f}"
     return res

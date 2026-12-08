@@ -9,11 +9,11 @@ from pyatnashki.solver import NODE_LIMIT, SOLVED, check_order, cost_of, solve_op
 
 
 class PuzzleWorkflowTests(TestCase):
-    def process(self, text, max_nodes=1000):
+    def process(self, text, max_nodes=1000, **options):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "input.txt"
             path.write_text(text, encoding="utf-8")
-            return process_file(path, max_nodes)
+            return process_file(path, max_nodes, **options)
 
     def test_blank_and_block_terminator(self):
         board = "DATA\nSIZE 1 2\n= 1/ -- конец блока\n"
@@ -143,6 +143,22 @@ class PuzzleWorkflowTests(TestCase):
         result = self.process(text, max_nodes=200_000)
         self.assertEqual((result.result, result.moves, result.cost, result.P),
                          ("решено", 50, 177, 15))
+
+    def test_best_effort_returns_valid_solution_and_upper_score_at_limit(self):
+        text = ("DATA\nSIZE 4 4\n6 10 4 13\n2 8 1 15\n3 12 = 9\n14 7 5 11\n/\n"
+                "COST\n7 0 2 4 /\n")
+        self.assertEqual(self.process(text, max_nodes=50_000).result, "превышен лимит узлов")
+        limited = self.process(text, max_nodes=50_000, best_effort=True)
+        self.assertEqual(limited.result, "найдено при лимите поиска")
+        checked = check_order(parse_text(limited.text))
+        self.assertEqual((checked.code, checked.P, checked.F), (0, 15, limited.F))
+        self.assertGreaterEqual(limited.F, 1304)
+        exact = self.process(text, max_nodes=500_000, best_effort=True)
+        self.assertEqual((exact.result, exact.cost, exact.moves, exact.F), ("решено", 169, 52, 1331))
+        upper = int(limited.detail.split("верхняя оценка F = ", 1)[1].split(",", 1)[0])
+        self.assertLessEqual(limited.F, exact.F)
+        self.assertGreaterEqual(upper, exact.F)
+        self.assertIn(f"разрыв до максимума не более {upper - limited.F}", limited.text)
 
     def test_parallel_ida_keeps_optimal_length_and_node_limit(self):
         from numba import config, get_num_threads
