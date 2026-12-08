@@ -10,9 +10,18 @@ SOLVED, NODE_LIMIT, NOT_FOUND = range(3)
 
 # В последнем поле записи очереди храним координату пустой клетки,
 # два признака ограничений последнего хода и число выходов из линий.
+# Для Walking Distance старшие биты хранят две проекции.
 _BLANK_BITS = (MAX_SIDE * MAX_SIDE - 1).bit_length()
 _BLANK_MASK = (1 << _BLANK_BITS) - 1
 _DETOUR_SHIFT = _BLANK_BITS + 2
+# На 4×4 не больше 24 выходов из линий и 24 964 индексов Walking Distance.
+# Каждая фишка добавляет к оценке по оси до 3 ходов (Манхэттен) или 2
+# (выход из целевой линии), поэтому для оценки достаточно 6 бит.
+_WALK_SHIFT = _DETOUR_SHIFT + 5
+_WALK_INDEX_BITS = 15
+_WALK_INDEX_MASK = (1 << _WALK_INDEX_BITS) - 1
+_AXIS_STEPS_SHIFT = 2 * _WALK_INDEX_BITS
+_AXIS_STEPS_BITS = 6
 
 
 def _tile_at(state, cell, width, mask):
@@ -47,6 +56,22 @@ def _line_detours(state, rows, cols, width, mask, axis, line):
 
 def _estimate_line(state, rows, cols, width, mask, axis, line, table):
     return _line_detours(state, rows, cols, width, mask, axis, line)
+
+
+def _walking_extra(projection, distances, pair_costs, bonus):
+    row_id = projection & _WALK_INDEX_MASK
+    col_id = (projection >> _WALK_INDEX_BITS) & _WALK_INDEX_MASK
+    row_steps = (projection >> _AXIS_STEPS_SHIFT) & ((1 << _AXIS_STEPS_BITS) - 1)
+    col_steps = projection >> (_AXIS_STEPS_SHIFT + _AXIS_STEPS_BITS)
+    # Расстояния по каждой оси имеют одинаковую чётность: пустая клетка
+    # заканчивает на одной и той же линии. Удлинение даёт пары ходов.
+    vertical = max(0, int(distances[row_id]) - row_steps) // 2
+    horizontal = max(0, int(distances[col_id]) - col_steps) // 2
+    # Если проекция требует ещё хотя бы одну пару, поправка на последний
+    # ход уже учтена: её цена не выше цены любой такой пары.
+    if vertical or horizontal:
+        return 2 * (vertical + horizontal), pair_costs[0] * vertical + pair_costs[1] * horizontal
+    return 2 * bonus, min(pair_costs) * bonus
 
 
 def shortest_path(board, rows, cols, costs, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB):
@@ -89,7 +114,8 @@ def shortest_path(board, rows, cols, costs, max_nodes, *, ida_workers=1, pdb=DEF
     return _search(start, blank, rows, cols, tuple(costs), max_nodes, width, (1 << width) - 1)
 
 
-def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None):
+def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
+            walking=None, initial_ids=(0, 0)):
     n = rows * cols
     coordinates = [divmod(i, cols) for i in range(n)]
     neighbors = [
@@ -98,7 +124,7 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None)
         for i, (r, c) in enumerate(coordinates)
     ]
 
-    initial_steps = initial_cost = 0
+    initial_steps = initial_cost = vertical_steps = 0
     last_move_flags = detour_count = 0
     last_tiles = (n - cols, n - 1)
     last_lines = (rows - 1, cols - 1)
@@ -111,8 +137,11 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None)
                 last_move_flags |= 1
             if tile == last_tiles[1] and c != last_lines[1]:
                 last_move_flags |= 2
-            initial_steps += abs(tr - r) + abs(tc - c)
-            initial_cost += abs(tr - r) * costs[int(tr > r)]
+            vertical = abs(tr - r)
+            if walking is not None:
+                vertical_steps += vertical
+            initial_steps += vertical + abs(tc - c)
+            initial_cost += vertical * costs[int(tr > r)]
             initial_cost += abs(tc - c) * costs[2 + int(tc > c)]
     pair_costs = (costs[0] + costs[1], costs[2] + costs[3])
     cheapest_pair = min(pair_costs)
@@ -122,6 +151,8 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None)
             detour_count += detours
             initial_steps += 2 * detours
             initial_cost += pair_costs[axis] * detours
+            if walking is not None and axis == 0:
+                vertical_steps += 2 * detours
 
     # Последняя фишка должна пройти через правый нижний угол. Если ни одна
     # из двух возможных фишек ещё не на нужном краю, обязателен лишний ход
@@ -129,11 +160,19 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None)
     # учитываться в оценке, поэтому применяем поправку только без конфликтов.
     bonus = int(initial_steps > 0 and detour_count == 0 and last_move_flags == 3)
     packed_blank = blank | (last_move_flags << _BLANK_BITS) | (detour_count << _DETOUR_SHIFT)
+    extra_steps, extra_cost = 2 * bonus, cheapest_pair * bonus
+    if walking is not None:
+        distances, transitions = walking
+        projection = initial_ids[0] | (initial_ids[1] << _WALK_INDEX_BITS)
+        projection |= vertical_steps << _AXIS_STEPS_SHIFT
+        projection |= (initial_steps - vertical_steps) << (_AXIS_STEPS_SHIFT + _AXIS_STEPS_BITS)
+        packed_blank |= projection << _WALK_SHIFT
+        extra_steps, extra_cost = _walking_extra(projection, distances, pair_costs, bonus)
 
     # Python int сохраняет точность для любых входных стоимостей.
     # best: (стоимость, ходы, предыдущая позиция пустой клетки, направление).
     best = {start: (0, 0, -1, -1)}
-    queue = [(initial_cost + cheapest_pair * bonus, initial_steps + 2 * bonus, 0, 0, start, packed_blank)]
+    queue = [(initial_cost + extra_cost, initial_steps + extra_steps, 0, 0, start, packed_blank)]
     expanded = 0
     moves = []
     while queue:
@@ -153,10 +192,17 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None)
             return SOLVED, moves, expanded
         expanded += 1
         last_move_flags = (packed_blank >> _BLANK_BITS) & 3
-        detour_count = packed_blank >> _DETOUR_SHIFT
+        if walking is not None:
+            detour_count = (packed_blank >> _DETOUR_SHIFT) & 31
+            projection = packed_blank >> _WALK_SHIFT
+        else:
+            detour_count = packed_blank >> _DETOUR_SHIFT
         bonus = int(detour_count == 0 and last_move_flags == 3)
-        base_steps = f_steps - 2 * bonus
-        base_cost = f_cost - cheapest_pair * bonus
+        extra_steps, extra_cost = 2 * bonus, cheapest_pair * bonus
+        if walking is not None:
+            extra_steps, extra_cost = _walking_extra(projection, distances, pair_costs, bonus)
+        base_steps = f_steps - extra_steps
+        base_cost = f_cost - extra_cost
 
         for direction, dest in enumerate(neighbors[blank]):
             if dest < 0 or dest == previous_blank:
@@ -197,9 +243,19 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None)
             next_packed_blank = dest | (next_flags << _BLANK_BITS) | (next_detours << _DETOUR_SHIFT)
             next_steps = base_steps + 2 * extra
             next_bonus = int(next_steps > next_depth and next_detours == 0 and next_flags == 3)
+            extra_steps, extra_cost = 2 * next_bonus, cheapest_pair * next_bonus
+            if walking is not None:
+                index_shift = _WALK_INDEX_BITS * axis
+                projection_id = (projection >> index_shift) & _WALK_INDEX_MASK
+                next_id = int(transitions[projection_id, 4 * (direction & 1) + target])
+                next_projection = projection + ((next_id - projection_id) << index_shift)
+                steps_shift = _AXIS_STEPS_SHIFT + _AXIS_STEPS_BITS * axis
+                next_projection += (2 * extra - 1) << steps_shift
+                next_packed_blank |= next_projection << _WALK_SHIFT
+                extra_steps, extra_cost = _walking_extra(next_projection, distances, pair_costs, next_bonus)
             best[successor] = (next_cost, next_depth, blank, direction)
-            heappush(queue, (base_cost + pair_costs[axis] * extra + cheapest_pair * next_bonus,
-                             next_steps + 2 * next_bonus,
+            heappush(queue, (base_cost + pair_costs[axis] * extra + extra_cost,
+                             next_steps + extra_steps,
                              -next_depth, next_cost, successor, next_packed_blank))
 
     return NOT_FOUND, moves, expanded

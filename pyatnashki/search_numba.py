@@ -5,7 +5,8 @@ import numpy as np
 from numba import njit, types
 from numba.extending import overload, register_jitable
 
-from .search import _estimate_line, _line_detours, _search, _slide, _tile_at
+from .search import _estimate_line, _line_detours, _search, _slide, _tile_at, _walking_extra
+from .walking import walking_ids, walking_table
 
 # В каждом 64-битном слове помещается 12 пятибитных номеров фишек.
 CELLS_PER_WORD = 12
@@ -62,6 +63,7 @@ def _estimate_line_overload(state, rows, cols, width, mask, axis, line, table):
 
 
 register_jitable(_line_detours)
+register_jitable(inline="always")(_walking_extra)
 _search_jit = njit(cache=True)(_search)
 _table_line_detours = njit(inline="always")(_line_detours)
 
@@ -100,4 +102,9 @@ def search_compiled(board, blank, rows, cols, costs, max_nodes):
         state = (_pack(board[:CELLS_PER_WORD], width), _pack(board[CELLS_PER_WORD:], width))
     mask = np.uint64((1 << width) - 1)
     table = _conflict_table_4x4() if rows == cols == 4 else None
+    if table is not None and costs[0] + costs[1] != costs[2] + costs[3]:
+        index, distances, transitions = walking_table()
+        ids = walking_ids(board, index)
+        return _search_jit(state, blank, rows, cols, costs, max_nodes, width, mask, table,
+                           (distances, transitions), ids)
     return _search_jit(state, blank, rows, cols, costs, max_nodes, width, mask, table)
