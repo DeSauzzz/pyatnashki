@@ -202,6 +202,25 @@ class PuzzleWorkflowTests(TestCase):
         self.assertGreater(result.F, limited.F)
         self.assertEqual(check_order(parse_text(result.text)).code, 0)
 
+    def test_weighted_pdb_reuses_frontier_to_improve_score_at_limit(self):
+        text = ("DATA\nSIZE 4 4\n13 7 6 =\n9 14 11 10\n2 4 3 5\n15 8 12 1\n/\n"
+                "COST\n8 0 0 6 /\n")
+        baseline = self.process(text, max_nodes=90_000, perimeter=True, weighted_pdb=True)
+        self.assertEqual(baseline.F, 1228)
+        result = self.process(text, max_nodes=90_000, portfolio=True)
+        self.assertEqual(result.result, "найдено при лимите поиска")
+        self.assertGreaterEqual(result.F, 1248)
+        checked = check_order(parse_text(result.text))
+        self.assertEqual((checked.code, checked.P, checked.F), (0, 15, result.F))
+
+    def test_portfolio_keeps_baseline_when_reweighted_search_finds_worse_path(self):
+        text = ("DATA\nSIZE 4 4\n14 13 4 5\n10 = 1 8\n7 6 3 12\n11 15 9 2\n/\n"
+                "COST\n1 1 1 2 /\n")
+        baseline = self.process(text, max_nodes=100_000, perimeter=True, weighted_pdb=True)
+        portfolio = self.process(text, max_nodes=100_000, portfolio=True)
+        self.assertEqual((portfolio.F, portfolio.moves), (1436, 52))
+        self.assertEqual(portfolio.text, baseline.text)
+
     def test_weighted_pdb_disk_cache_reuses_frontiers_across_tariffs(self):
         import os
 

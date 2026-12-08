@@ -30,6 +30,8 @@ def main(argv=None):
                     help="включить best-effort с таблицей точных путей от цели на взвешенном поле 4 × 4")
     ap.add_argument("--weighted-pdb", action="store_true",
                     help="включить best-effort с дополнительной PDB 4–4–4–3 на взвешенном поле 4 × 4")
+    ap.add_argument("--portfolio", action="store_true",
+                    help="сравнить два варианта A* на взвешенном поле 4 × 4 и сохранить лучший маршрут")
     ap.add_argument("--ida-workers", type=int, default=1,
                     help="число потоков IDA* для сложных полей 4 × 4 (по умолчанию 1)")
     ap.add_argument("--pdb", choices=PDB_CHOICES, default=DEFAULT_PDB,
@@ -51,7 +53,8 @@ def main(argv=None):
     for path in files:
         try:
             res = process_file(path, args.max_nodes, ida_workers=args.ida_workers, pdb=args.pdb,
-                               best_effort=args.best_effort, perimeter=args.perimeter, weighted_pdb=args.weighted_pdb)
+                               best_effort=args.best_effort, perimeter=args.perimeter,
+                               weighted_pdb=args.weighted_pdb, portfolio=args.portfolio)
         except PDBCacheError as error:
             ap.exit(2, f"{ap.prog}: {error}\n")
         name = os.path.splitext(os.path.basename(path))[0] + "_result.txt"

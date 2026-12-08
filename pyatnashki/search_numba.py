@@ -1,5 +1,6 @@
 """Специализации общего A* для полей, упакованных в машинные слова."""
 from functools import lru_cache
+from sys import maxsize
 
 import numpy as np
 from numba import njit, types
@@ -10,8 +11,8 @@ from .compact import allocate_storage, grow_storage, slot_for
 from .perimeter import build_perimeter, perimeter_size
 from .search import (DIRECTIONS, NODE_LIMIT, NOT_FOUND, SEED_WEIGHTS, SOLVED, _append_tail, _count,
                      _directional_cost, _estimate_line, _line_detours, _lookup, _new_best, _pdb_slide,
-                     _pdb_start_cost, _queue_entry, _queue_metadata, _reconstruct, _reserve, _save, _search,
-                     _slide, _tail_label, _tile_at, _walking_extra)
+                     _pdb_start_cost, _queue_entry, _queue_metadata, _reconstruct, _reserve, _reweight_queue,
+                     _save, _search, _slide, _tail_label, _tile_at, _walking_extra)
 from .walking import walking_ids, walking_table
 
 # В каждом 64-битном слове помещается 12 пятибитных номеров фишек.
@@ -70,6 +71,7 @@ def _estimate_line_overload(state, rows, cols, width, mask, axis, line, table):
 
 register_jitable(_line_detours)
 register_jitable(_reconstruct)
+register_jitable(_reweight_queue)
 register_jitable(inline="always")(_walking_extra)
 register_jitable(inline="always")(_directional_cost)
 
@@ -285,6 +287,13 @@ def _walking_args(board):
 def search_bounded_4x4(board, costs, max_nodes, *, compact=True, use_perimeter=False, use_beam=True,
                        use_weighted_pdb=False):
     """Ищет допустимый путь, затем доказывает его оптимальность или улучшает его."""
+    return next(search_bounded_passes(board, costs, max_nodes, compact=compact, use_perimeter=use_perimeter,
+                                      use_beam=use_beam, use_weighted_pdb=use_weighted_pdb))
+
+
+def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimeter=False, use_beam=True,
+                          use_weighted_pdb=False):
+    """Переиспользует подготовку при запуске второго варианта A*."""
     perimeter_limit = perimeter_size(max_nodes) if use_perimeter else 0
     perimeter = build_perimeter(costs, perimeter_limit) if perimeter_limit else None
     max_nodes -= perimeter_limit
@@ -308,17 +317,32 @@ def search_bounded_4x4(board, costs, max_nodes, *, compact=True, use_perimeter=F
             if cutoff is None or key < cutoff:
                 seed, cutoff = candidate, key
 
-    memory = None
-    if compact and 0 < max_nodes <= np.iinfo(np.int32).max:
-        memory = allocate_storage(min(max_nodes, 32_768))
+    weighted_args = ()
     if use_weighted_pdb:
         from .weighted_pdb import prepare_weighted_pdb
 
-        weighted_pdb, key = prepare_weighted_pdb(board, costs)
-        code, moves, expanded, lower_cost = _search_jit(*args, max_nodes, *tables, None, cutoff, True, memory,
-                                                       perimeter, weighted_pdb, key)
-    else:
-        code, moves, expanded, lower_cost = _search_jit(*args, max_nodes, *tables, None, cutoff, True, memory, perimeter)
+        weighted_args = prepare_weighted_pdb(board, costs)
+    result = _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, seed, cutoff, seed_expanded)
+    yield result
+    if (result[0] == NODE_LIMIT and weighted_args and perimeter is not None and seed_expanded
+            and min(costs[0] + costs[1], costs[2] + costs[3]) > 0):
+        phase_nodes = min(6_000, max(1, max_nodes // 15))
+        yield _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args,
+                            seed, cutoff, seed_expanded, phase_nodes=phase_nodes)
+
+
+def _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, seed, cutoff, seed_expanded,
+                  *, phase_nodes=None):
+    memory = None
+    if compact and 0 < max_nodes <= np.iinfo(np.int32).max:
+        memory = allocate_storage(min(max_nodes, 32_768))
+    search_cutoff = cutoff
+    if phase_nodes is not None:
+        weighted_args = (*weighted_args, phase_nodes)
+        if cutoff is None:
+            search_cutoff = (maxsize, maxsize)
+    code, moves, expanded, lower_cost = _search_jit(*args, max_nodes, *tables, None, search_cutoff, True, memory,
+                                                   perimeter, *weighted_args)
     if cutoff is not None:
         if code == NOT_FOUND:
             return SOLVED, seed, expanded + seed_expanded, cutoff[0]
