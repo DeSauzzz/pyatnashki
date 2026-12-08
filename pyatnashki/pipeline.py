@@ -6,7 +6,9 @@ from . import output
 from .config import DEFAULT_PDB, TILE_SCORE
 from .model import TestResult
 from .parsing import FormatError, parse_file
-from .solver import NODE_LIMIT, NOT_FOUND, is_solvable, solve_best_effort, solve_optimal
+from .solver import (
+    NODE_LIMIT, NOT_FOUND, is_solvable, solve_best_effort, solve_constructive, solve_optimal,
+)
 from .validator import validate_order
 
 
@@ -31,9 +33,11 @@ def _check_mode(prob, res):
         res.detail = " | ".join(filter(None, (res.detail, output.no_solution().strip())))
 
 
-def _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort):
+def _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, constructive):
     lower_cost = None
-    if best_effort:
+    if constructive:
+        code, moves = solve_constructive(prob)
+    elif best_effort:
         code, moves, expanded, lower_cost = solve_best_effort(prob, max_nodes, ida_workers=ida_workers, pdb=pdb)
     else:
         code, moves, expanded = solve_optimal(prob, max_nodes, ida_workers=ida_workers, pdb=pdb)
@@ -51,8 +55,13 @@ def _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort):
             res.text = f"Ошибка проверки сгенерированного решения: {res.detail}\n"
             return
         res.result, res.moves, res.cost, res.P, res.F = "решено", len(moves), st.cost, st.P, st.F
-        res.detail = f"раскрыто узлов {expanded}"
         res.text = output.solution(prob, moves, st)
+        if constructive:
+            res.result = "собрано конструктивно"
+            res.detail = "оптимальность не проверялась"
+            res.text += "-- Конструктивная сборка. Оптимальность не проверялась.\n"
+            return
+        res.detail = f"раскрыто узлов {expanded}"
         if code == NODE_LIMIT:
             upper_f = TILE_SCORE * st.P - lower_cost
             gap = upper_f - st.F
@@ -63,7 +72,8 @@ def _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort):
             res.text += f"-- При лимите поиска {max_nodes} {proof}.\n"
 
 
-def process_file(path, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, best_effort=False):
+def process_file(path, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB,
+                 best_effort=False, constructive=False):
     """Возвращает TestResult; текст файла результата - в поле text."""
     t0 = time.perf_counter()
     res = TestResult(test=os.path.basename(path))
@@ -76,6 +86,6 @@ def process_file(path, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, best_effort
         if prob.order is not None:
             _check_mode(prob, res)
         else:
-            _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort)
+            _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, constructive)
     res.time = f"{time.perf_counter() - t0:.3f}"
     return res

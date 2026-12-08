@@ -11,7 +11,7 @@ def write_summary(path, results, total_time):
     rows = [[str(getattr(r, k)) for _, k in COLUMNS] for r in results]
     widths = [max([len(h)] + [len(row[i]) for row in rows]) for i, (h, _) in enumerate(COLUMNS)]
     lines = [
-        "Итоги расчёта: пятнашки N x M, точное решение",
+        "Итоги расчёта: пятнашки N x M",
         f"Дата: {time.strftime('%Y-%m-%d %H:%M:%S')}",
     ]
     lines += [f"Тестов: {len(results)}, общее время: {total_time:.2f} с", ""]

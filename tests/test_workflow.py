@@ -77,6 +77,26 @@ class PuzzleWorkflowTests(TestCase):
         self.assertEqual(problem.order, [(11, 2), (12, 0), (18, 0)])
         self.assertEqual(check_order(problem).final, list(range(1, 24)) + [0])
 
+    def test_constructive_mode_writes_a_valid_order_at_a_tiny_exact_search_limit(self):
+        board = ("DATA\nSIZE 4 6\n1 2 3 4 5 6\n7 8 9 10 = 11\n"
+                 "13 14 15 16 17 12\n19 20 21 22 23 18\n/\n")
+        for prices in ("3 0 2 1", "0 0 0 0", "100000000000000000000 0 1 0"):
+            with self.subTest(prices=prices):
+                result = self.process(board + f"COST\n{prices} /\n", 1, constructive=True)
+                self.assertEqual((result.result, result.P), ("собрано конструктивно", 23))
+                completed = parse_text(result.text)
+                checked = check_order(completed)
+                self.assertEqual(checked.code, 0)
+                self.assertEqual(checked.final, list(range(1, 24)) + [0])
+                self.assertEqual((result.cost, result.F), (checked.cost, checked.F))
+
+    def test_constructive_mode_checks_reachability_and_respects_supplied_order(self):
+        unsolvable = self.process("DATA\nSIZE 2 2\n2 1\n3 =\n/\n", constructive=True)
+        self.assertEqual(unsolvable.result, "нет решения")
+        board = "DATA\nSIZE 2 3\n1 2 3\n4 = 5\n/\nORDER\n5 L\n/\n"
+        with patch("pyatnashki.pipeline.solve_constructive", side_effect=AssertionError):
+            self.assertEqual(self.process(board, constructive=True).result, "ORDER корректен")
+
     def test_large_cost_on_small_board_preserves_exact_arithmetic(self):
         problem = parse_text(
             "DATA\nSIZE 2 3\n1 2 3\n= 4 5\n/\nCOST\n0 0 100000000000000000000 0 /\n"

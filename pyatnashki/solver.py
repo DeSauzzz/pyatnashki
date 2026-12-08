@@ -46,6 +46,19 @@ def solve_optimal(prob: Problem, max_nodes: int, *, ida_workers=1, pdb=DEFAULT_P
                          ida_workers=ida_workers, pdb=pdb)
 
 
+def solve_constructive(prob: Problem):
+    """Возвращает полный путь для достижимого поля без доказательства оптимальности."""
+    if not is_solvable(prob):
+        return NOT_FOUND, []
+    direct = direct_path(prob.board, prob.board.index(0), prob.N, prob.M, 2)
+    if direct is not None:
+        return direct[0], direct[1]
+
+    from .constructive import construct_moves
+
+    return SOLVED, construct_moves(prob.board, prob.N, prob.M, prob.cost)
+
+
 def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB):
     """К результату поиска добавляет нижнюю границу стоимости при остановке."""
     costs = tuple(prob.cost)
