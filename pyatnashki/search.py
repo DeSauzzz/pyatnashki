@@ -1,5 +1,5 @@
 """Точный A* с приоритетом по стоимости, затем по числу ходов."""
-from heapq import heappop, heappush
+from heapq import heapify, heappop, heappush
 from sys import maxsize
 
 from .config import DEFAULT_PDB, MAX_SIDE, PDB_CHOICES
@@ -113,6 +113,18 @@ def _queue_metadata(entry):
     return entry[0], 0, 0
 
 
+def _reweight_queue(queue, old_weight, weight, weighted_pdb):
+    for i, entry in enumerate(queue):
+        priority, steps, neg_depth, cost, state, blank = entry[:6]
+        base_cost, key, projection_cost = _queue_metadata(entry)
+        priority = cost + weight * ((priority - cost) // old_weight)
+        steps = weight * ((steps + neg_depth) // old_weight) - neg_depth
+        base_cost = cost + weight * ((base_cost - cost) // old_weight)
+        queue[i] = _queue_entry(priority, steps, neg_depth, cost, state, blank,
+                                base_cost, key, projection_cost, weighted_pdb)
+    heapify(queue)
+
+
 def _pdb_start_cost(weighted_pdb, key):
     return 0
 
@@ -195,7 +207,7 @@ def direct_path(board, blank, rows, cols, max_nodes):
 
 def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
             walking=None, initial_ids=(0, 0), weight=None, cutoff=None, keep_candidate=False, storage=None,
-            perimeter=None, weighted_pdb=None, pdb_key=0):
+            perimeter=None, weighted_pdb=None, pdb_key=0, phase_nodes=None):
     n = rows * cols
     coordinates = [divmod(i, cols) for i in range(n)]
     neighbors = [
@@ -260,13 +272,20 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
             moves = _reconstruct(best, start, blank, width, mask)
             _append_tail(perimeter, start, blank, width, mask, moves)
             return SOLVED, moves, 0, tail_cost
-    if weight is not None:
-        first_cost *= weight
-        first_steps *= weight
     projection_cost = _pdb_start_cost(weighted_pdb, pdb_key)
     priority = first_cost
     if weighted_pdb is not None:
         priority = max(priority, _directional_cost(projection_cost, blank, costs))
+    initial_lower = priority
+    active_weight = 1 if weight is None else weight
+    if phase_nodes is not None:
+        active_weight = 3
+        switch_at = phase_nodes
+    else:
+        switch_at = 0
+    priority *= active_weight
+    first_cost *= active_weight
+    first_steps *= active_weight
     queue = [_queue_entry(priority, first_steps, 0, 0, start, packed_blank,
                           first_cost, pdb_key, projection_cost, weighted_pdb)]
     expanded = 0
@@ -274,7 +293,13 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
     saved_goal = start
     saved_blank = n - 1
     saved_cost, saved_steps = -1, 0
+    best_label = cutoff
     while queue:
+        if phase_nodes is not None and active_weight > 1 and expanded >= switch_at:
+            # Перестраиваем только очередь. Лучшие пути до состояний сохраняются.
+            _reweight_queue(queue, active_weight, active_weight - 1, weighted_pdb)
+            active_weight -= 1
+            switch_at = expanded + phase_nodes
         entry = heappop(queue)
         priority, f_steps, neg_depth, cost, state, packed_blank = entry[:6]
         f_cost, pdb_key, projection_cost = _queue_metadata(entry)
@@ -286,12 +311,15 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
         best_cost, depth, previous_blank, _ = _lookup(best, state)
         if (cost, -neg_depth) != (best_cost, depth):
             continue
-        if weight is not None:
-            f_cost = cost + (f_cost - cost) // weight
-            f_steps = depth + (f_steps - depth) // weight
-            priority = f_cost
-        if cutoff is not None and (priority, f_steps) >= cutoff:
-            break
+        if active_weight > 1:
+            f_cost = cost + (f_cost - cost) // active_weight
+            f_steps = depth + (f_steps - depth) // active_weight
+            priority = cost + (priority - cost) // active_weight
+        if best_label is not None and (priority, f_steps) >= best_label:
+            # По взвешенному порядку нельзя доказать, что остальные узлы хуже.
+            if phase_nodes is None or active_weight == 1:
+                break
+            continue
         if f_steps == depth or terminal:
             moves = _reconstruct(best, state, blank, width, mask)
             if perimeter is not None:
@@ -321,7 +349,7 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
             if known_cost >= 0:
                 if (next_cost, next_depth) >= (known_cost, known_depth):
                     continue
-            elif cutoff is None and _count(best) >= max_nodes:
+            elif best_label is None and _count(best) >= max_nodes:
                 if keep_candidate and saved_goal != start:
                     moves = _reconstruct(best, saved_goal, saved_blank, width, mask)
                     if perimeter is not None:
@@ -378,29 +406,44 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
             next_priority = estimated_cost
             if weighted_pdb is not None:
                 next_priority = max(next_priority, next_cost + _directional_cost(next_projection_cost, dest, costs))
-            if cutoff is not None:
-                if (next_priority, estimated_steps) >= cutoff:
+            if best_label is not None:
+                if (next_priority, estimated_steps) >= best_label:
                     continue
                 if known_cost < 0 and _count(best) >= max_nodes:
                     # f_cost извлечённого узла остаётся нижней границей:
                     # его ветвь ещё не просмотрена полностью.
+                    if phase_nodes is not None:
+                        return NODE_LIMIT, moves, expanded, priority if active_weight == 1 else initial_lower
                     if keep_candidate and saved_goal != start:
                         moves = _reconstruct(best, saved_goal, saved_blank, width, mask)
                         if perimeter is not None:
                             _append_tail(perimeter, saved_goal, saved_blank, width, mask, moves)
                     return NODE_LIMIT, moves, expanded, priority
-            if keep_candidate and (estimated_steps == next_depth or has_tail):
-                if perimeter is None or saved_cost < 0 or (estimated_cost, estimated_steps) < (saved_cost, saved_steps):
-                    saved_goal, saved_blank = successor, dest
-                    saved_cost, saved_steps = estimated_cost, estimated_steps
-            if weight is not None:
-                estimated_cost = next_cost + weight * (estimated_cost - next_cost)
-                estimated_steps = next_depth + weight * (estimated_steps - next_depth)
-                next_priority = estimated_cost
             if storage is not None and known_cost < 0:
                 best = _reserve(best, max_nodes)
             _save(best, successor, next_cost, next_depth, blank, direction)
+            if keep_candidate and (estimated_steps == next_depth or has_tail):
+                if phase_nodes is not None:
+                    # Сохраняем путь сразу: при переоткрытии узлов его префикс меняется.
+                    moves = _reconstruct(best, successor, dest, width, mask)
+                    if perimeter is not None:
+                        _append_tail(perimeter, successor, dest, width, mask, moves)
+                    saved_cost = 0
+                    for _, move_direction in moves:
+                        saved_cost += costs[move_direction]
+                    best_label = (saved_cost, len(moves))
+                    switch_at = min(switch_at, expanded)
+                    continue
+                if perimeter is None or saved_cost < 0 or (estimated_cost, estimated_steps) < (saved_cost, saved_steps):
+                    saved_goal, saved_blank = successor, dest
+                    saved_cost, saved_steps = estimated_cost, estimated_steps
+            if active_weight > 1:
+                estimated_cost = next_cost + active_weight * (estimated_cost - next_cost)
+                estimated_steps = next_depth + active_weight * (estimated_steps - next_depth)
+                next_priority = next_cost + active_weight * (next_priority - next_cost)
             heappush(queue, _queue_entry(next_priority, estimated_steps, -next_depth, next_cost, successor,
                                         next_packed_blank, estimated_cost, next_key, next_projection_cost, weighted_pdb))
 
+    if phase_nodes is not None and saved_cost >= 0:
+        return SOLVED, moves, expanded, saved_cost
     return NOT_FOUND, moves, expanded, 0

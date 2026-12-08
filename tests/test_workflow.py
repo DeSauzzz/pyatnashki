@@ -202,6 +202,15 @@ class PuzzleWorkflowTests(TestCase):
         self.assertGreater(result.F, limited.F)
         self.assertEqual(check_order(parse_text(result.text)).code, 0)
 
+    def test_weighted_pdb_reuses_frontier_to_improve_score_at_limit(self):
+        text = ("DATA\nSIZE 4 4\n13 7 6 =\n9 14 11 10\n2 4 3 5\n15 8 12 1\n/\n"
+                "COST\n8 0 0 6 /\n")
+        result = self.process(text, max_nodes=90_000, perimeter=True, weighted_pdb=True)
+        self.assertEqual(result.result, "найдено при лимите поиска")
+        self.assertGreaterEqual(result.F, 1248)
+        checked = check_order(parse_text(result.text))
+        self.assertEqual((checked.code, checked.P, checked.F), (0, 15, result.F))
+
     def test_weighted_pdb_disk_cache_reuses_frontiers_across_tariffs(self):
         import os
 

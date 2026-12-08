@@ -1,5 +1,6 @@
 """Специализации общего A* для полей, упакованных в машинные слова."""
 from functools import lru_cache
+from sys import maxsize
 
 import numpy as np
 from numba import njit, types
@@ -10,8 +11,8 @@ from .compact import allocate_storage, grow_storage, slot_for
 from .perimeter import build_perimeter, perimeter_size
 from .search import (DIRECTIONS, NODE_LIMIT, NOT_FOUND, SEED_WEIGHTS, SOLVED, _append_tail, _count,
                      _directional_cost, _estimate_line, _line_detours, _lookup, _new_best, _pdb_slide,
-                     _pdb_start_cost, _queue_entry, _queue_metadata, _reconstruct, _reserve, _save, _search,
-                     _slide, _tail_label, _tile_at, _walking_extra)
+                     _pdb_start_cost, _queue_entry, _queue_metadata, _reconstruct, _reserve, _reweight_queue,
+                     _save, _search, _slide, _tail_label, _tile_at, _walking_extra)
 from .walking import walking_ids, walking_table
 
 # В каждом 64-битном слове помещается 12 пятибитных номеров фишек.
@@ -70,6 +71,7 @@ def _estimate_line_overload(state, rows, cols, width, mask, axis, line, table):
 
 register_jitable(_line_detours)
 register_jitable(_reconstruct)
+register_jitable(_reweight_queue)
 register_jitable(inline="always")(_walking_extra)
 register_jitable(inline="always")(_directional_cost)
 
@@ -315,8 +317,13 @@ def search_bounded_4x4(board, costs, max_nodes, *, compact=True, use_perimeter=F
         from .weighted_pdb import prepare_weighted_pdb
 
         weighted_pdb, key = prepare_weighted_pdb(board, costs)
-        code, moves, expanded, lower_cost = _search_jit(*args, max_nodes, *tables, None, cutoff, True, memory,
-                                                       perimeter, weighted_pdb, key)
+        if perimeter is not None and seed_expanded and min(costs[0] + costs[1], costs[2] + costs[3]) > 0:
+            phase_nodes = min(6_000, max(1, max_nodes // 15))
+            code, moves, expanded, lower_cost = _search_jit(*args, max_nodes, *tables, None, cutoff or (maxsize, maxsize),
+                                                           True, memory, perimeter, weighted_pdb, key, phase_nodes)
+        else:
+            code, moves, expanded, lower_cost = _search_jit(*args, max_nodes, *tables, None, cutoff, True, memory,
+                                                           perimeter, weighted_pdb, key)
     else:
         code, moves, expanded, lower_cost = _search_jit(*args, max_nodes, *tables, None, cutoff, True, memory, perimeter)
     if cutoff is not None:
