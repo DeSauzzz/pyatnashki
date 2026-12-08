@@ -62,9 +62,20 @@ def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perime
     from .search_numba import search_bounded_4x4
 
     result = search_bounded_4x4(prob.board, costs, max_nodes, use_perimeter=perimeter)
-    code, moves, expanded, lower_cost = result
-    if code != NODE_LIMIT or min(costs[0] + costs[1], costs[2] + costs[3]) != 0:
+    if result[0] != NODE_LIMIT:
         return result
+    if min(costs[0] + costs[1], costs[2] + costs[3]) == 0:
+        result = _try_free_axis(prob, costs, max_nodes, perimeter, result)
+    code, moves, expanded, lower_cost = result
+    if moves:
+        from .order_optimize import optimize_order
+
+        moves = optimize_order(prob.board, prob.N, prob.M, costs, moves)
+    return code, moves, expanded, lower_cost
+
+
+def _try_free_axis(prob, costs, max_nodes, perimeter, result):
+    code, moves, expanded, lower_cost = result
     current_cost = sum(costs[d] for _, d in moves) if moves else None
     if current_cost == lower_cost:
         return result
