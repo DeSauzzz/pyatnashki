@@ -5,7 +5,8 @@ import numpy as np
 from numba import njit, types
 from numba.extending import overload, register_jitable
 
-from .search import _estimate_line, _line_detours, _search, _slide, _tile_at, _walking_extra
+from .search import (NODE_LIMIT, NOT_FOUND, SEED_WEIGHTS, SOLVED, _estimate_line, _line_detours, _reconstruct,
+                     _search, _slide, _tile_at, _walking_extra)
 from .walking import walking_ids, walking_table
 
 # В каждом 64-битном слове помещается 12 пятибитных номеров фишек.
@@ -63,6 +64,7 @@ def _estimate_line_overload(state, rows, cols, width, mask, axis, line, table):
 
 
 register_jitable(_line_detours)
+register_jitable(_reconstruct)
 register_jitable(inline="always")(_walking_extra)
 _search_jit = njit(cache=True)(_search)
 _table_line_detours = njit(inline="always")(_line_detours)
@@ -103,8 +105,36 @@ def search_compiled(board, blank, rows, cols, costs, max_nodes):
     mask = np.uint64((1 << width) - 1)
     table = _conflict_table_4x4() if rows == cols == 4 else None
     if table is not None and costs[0] + costs[1] != costs[2] + costs[3]:
-        index, distances, transitions = walking_table()
-        ids = walking_ids(board, index)
+        walking, ids = _walking_args(board)
         return _search_jit(state, blank, rows, cols, costs, max_nodes, width, mask, table,
-                           (distances, transitions), ids)
-    return _search_jit(state, blank, rows, cols, costs, max_nodes, width, mask, table)
+                           walking, ids)[:3]
+    return _search_jit(state, blank, rows, cols, costs, max_nodes, width, mask, table)[:3]
+
+
+def _walking_args(board):
+    index, distances, transitions = walking_table()
+    return (distances, transitions), walking_ids(board, index)
+
+
+def search_bounded_4x4(board, costs, max_nodes):
+    """Ищет допустимый путь, затем доказывает его оптимальность или улучшает его."""
+    walking, ids = _walking_args(board)
+    args = (_pack(board, 4), board.index(0), 4, 4, costs)
+    tables = (4, np.uint64(15), _conflict_table_4x4(), walking, ids)
+    seed_limit = min(max_nodes, 15_000)
+    seed, cutoff, seed_expanded = [], None, 0
+    for weight in SEED_WEIGHTS:
+        _, candidate, visited, _ = _search_jit(*args, seed_limit, *tables, weight, None, True)
+        seed_expanded += visited
+        if candidate:
+            key = (sum(costs[d] for _, d in candidate), len(candidate))
+            if cutoff is None or key < cutoff:
+                seed, cutoff = candidate, key
+
+    code, moves, expanded, lower_cost = _search_jit(*args, max_nodes, *tables, None, cutoff, True)
+    if cutoff is not None:
+        if code == NOT_FOUND:
+            return SOLVED, seed, expanded + seed_expanded, cutoff[0]
+        if code == NODE_LIMIT:
+            return NODE_LIMIT, moves or seed, expanded + seed_expanded, min(cutoff[0], lower_cost)
+    return code, moves, expanded + seed_expanded, lower_cost

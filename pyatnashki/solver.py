@@ -1,9 +1,10 @@
 """Проверка разрешимости и поиск решения."""
+from sys import maxsize
 from typing import List
 
 from .config import DEFAULT_PDB
 from .model import Problem
-from .search import NODE_LIMIT, NOT_FOUND, SOLVED, shortest_path
+from .search import NODE_LIMIT, NOT_FOUND, SEED_WEIGHTS, SOLVED, cost_bound, direct_path, shortest_path
 
 
 def is_solvable(prob: Problem) -> bool:
@@ -43,3 +44,21 @@ def solve_optimal(prob: Problem, max_nodes: int, *, ida_workers=1, pdb=DEFAULT_P
         return NOT_FOUND, [], 0
     return shortest_path(prob.board, prob.N, prob.M, prob.cost, max_nodes,
                          ida_workers=ida_workers, pdb=pdb)
+
+
+def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB):
+    """К результату поиска добавляет нижнюю границу стоимости при остановке."""
+    costs = tuple(prob.cost)
+    if (prob.N != 4 or prob.M != 4 or costs[0] + costs[1] == costs[2] + costs[3]
+            or not 0 < max_nodes <= maxsize
+            or cost_bound(4, 4, max_nodes, costs) > maxsize // max(SEED_WEIGHTS)):
+        return (*solve_optimal(prob, max_nodes, ida_workers=ida_workers, pdb=pdb), None)
+    if not is_solvable(prob):
+        return NOT_FOUND, [], 0, None
+    direct = direct_path(prob.board, prob.board.index(0), 4, 4, max_nodes)
+    if direct is not None:
+        return (*direct, None)
+
+    from .search_numba import search_bounded_4x4
+
+    return search_bounded_4x4(prob.board, costs, max_nodes)
