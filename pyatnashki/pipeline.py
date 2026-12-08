@@ -31,11 +31,12 @@ def _check_mode(prob, res):
         res.detail = " | ".join(filter(None, (res.detail, output.no_solution().strip())))
 
 
-def _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, perimeter, weighted_pdb):
+def _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, perimeter, weighted_pdb, portfolio):
     lower_cost = None
-    if best_effort or perimeter or weighted_pdb:
+    if best_effort or perimeter or weighted_pdb or portfolio:
         code, moves, expanded, lower_cost = solve_best_effort(
-            prob, max_nodes, ida_workers=ida_workers, pdb=pdb, perimeter=perimeter, weighted_pdb=weighted_pdb)
+            prob, max_nodes, ida_workers=ida_workers, pdb=pdb, perimeter=perimeter, weighted_pdb=weighted_pdb,
+            portfolio=portfolio)
     else:
         code, moves, expanded = solve_optimal(prob, max_nodes, ida_workers=ida_workers, pdb=pdb)
     if code == NOT_FOUND:
@@ -65,7 +66,7 @@ def _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, perimeter, 
 
 
 def process_file(path, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, best_effort=False, perimeter=False,
-                 weighted_pdb=False):
+                 weighted_pdb=False, portfolio=False):
     """Возвращает TestResult; текст файла результата - в поле text."""
     t0 = time.perf_counter()
     res = TestResult(test=os.path.basename(path))
@@ -78,6 +79,6 @@ def process_file(path, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, best_effort
         if prob.order is not None:
             _check_mode(prob, res)
         else:
-            _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, perimeter, weighted_pdb)
+            _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, perimeter, weighted_pdb, portfolio)
     res.time = f"{time.perf_counter() - t0:.3f}"
     return res
