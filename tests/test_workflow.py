@@ -221,6 +221,17 @@ class PuzzleWorkflowTests(TestCase):
         self.assertEqual((portfolio.F, portfolio.moves), (1436, 52))
         self.assertEqual(portfolio.text, baseline.text)
 
+    def test_full_board_segment_search_improves_generated_order_at_limit(self):
+        text = ("DATA\nSIZE 4 4\n13 11 2 10\n9 12 6 7\n5 3 8 =\n4 1 15 14\n/\n"
+                "COST\n3 0 13 0 /\n")
+        options = dict(max_nodes=160_000, perimeter=True, weighted_pdb=True)
+        baseline = self.process(text, **options)
+        improved = self.process(text, refine_segments=True, **options)
+        self.assertEqual((baseline.F, improved.F, improved.moves), (1207, 1233, 77))
+        self.assertEqual(improved.result, "найдено при лимите поиска")
+        checked = check_order(parse_text(improved.text))
+        self.assertEqual((checked.code, checked.P, checked.F), (0, 15, improved.F))
+
     def test_weighted_pdb_disk_cache_reuses_frontiers_across_tariffs(self):
         import os
 
