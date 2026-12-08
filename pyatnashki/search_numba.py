@@ -5,6 +5,7 @@ import numpy as np
 from numba import njit, types
 from numba.extending import overload, register_jitable
 
+from .beam import beam_path
 from .compact import allocate_storage, grow_storage, slot_for
 from .perimeter import build_perimeter, perimeter_size
 from .search import (DIRECTIONS, NODE_LIMIT, NOT_FOUND, SEED_WEIGHTS, SOLVED, _append_tail, _count,
@@ -225,7 +226,7 @@ def _walking_args(board):
     return (distances, transitions), walking_ids(board, index)
 
 
-def search_bounded_4x4(board, costs, max_nodes, *, compact=True, use_perimeter=False):
+def search_bounded_4x4(board, costs, max_nodes, *, compact=True, use_perimeter=False, use_beam=True):
     """Ищет допустимый путь, затем доказывает его оптимальность или улучшает его."""
     perimeter_limit = perimeter_size(max_nodes) if use_perimeter else 0
     perimeter = build_perimeter(costs, perimeter_limit) if perimeter_limit else None
@@ -237,6 +238,13 @@ def search_bounded_4x4(board, costs, max_nodes, *, compact=True, use_perimeter=F
     seed, cutoff, seed_expanded = [], None, 0
     for weight in SEED_WEIGHTS:
         _, candidate, visited, _ = _search_jit(*args, seed_limit, *tables, weight, None, True, None, perimeter)
+        seed_expanded += visited
+        if candidate:
+            key = (sum(costs[d] for _, d in candidate), len(candidate))
+            if cutoff is None or key < cutoff:
+                seed, cutoff = candidate, key
+    if use_beam and seed_expanded:
+        candidate, visited = beam_path(args[0], args[1], costs, walking, ids, tables[2], seed_limit)
         seed_expanded += visited
         if candidate:
             key = (sum(costs[d] for _, d in candidate), len(candidate))
