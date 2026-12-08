@@ -167,6 +167,24 @@ class PuzzleWorkflowTests(TestCase):
         args = problem.board, tuple(problem.cost), 50_000
         self.assertEqual(search_bounded_4x4(*args), search_bounded_4x4(*args, compact=False))
 
+    def test_beam_improves_the_score_and_preserves_the_proven_optimum(self):
+        from pyatnashki.search_numba import search_bounded_4x4
+        from pyatnashki.validator import validate_order
+
+        text = ("DATA\nSIZE 4 4\n2 6 15 10\n9 4 11 5\n7 14 = 12\n3 1 13 8\n/\n"
+                "COST\n0 2 8 5 /\n")
+        problem = parse_text(text)
+        args = problem.board, tuple(problem.cost), 50_000
+        code, old_moves, _, _ = search_bounded_4x4(*args, use_perimeter=True, use_beam=False)
+        self.assertEqual(code, NODE_LIMIT)
+        limited = self.process(text, max_nodes=50_000, perimeter=True)
+        self.assertEqual(limited.result, "найдено при лимите поиска")
+        self.assertGreater(limited.F, validate_order(problem, old_moves).F)
+        self.assertGreaterEqual(limited.F, 1321)
+        self.assertEqual(check_order(parse_text(limited.text)).code, 0)
+        exact = self.process(text, max_nodes=500_000, perimeter=True)
+        self.assertEqual((exact.result, exact.moves, exact.F), ("решено", 50, 1323))
+
     def test_perimeter_uses_forward_tariffs_in_reverse_search(self):
         text = ("DATA\nSIZE 4 4\n1 2 3 4\n5 6 7 8\n9 10 = 11\n13 14 15 12\n/\n"
                 "COST\n7 1 2 8 /\n")
