@@ -152,12 +152,11 @@ def _policies(weights):
     return _build_policies(weights)
 
 
-def _comparison_weights(vertical, horizontal):
+def _comparison_weights(vertical, horizontal, bound=_PERMUTATIONS + _LOOKAHEAD):
     if not vertical or not horizontal:
         return int(bool(vertical)), int(bool(horizontal))
     divisor = gcd(vertical, horizontal)
     vertical, horizontal = vertical // divisor, horizontal // divisor
-    bound = _PERMUTATIONS + _LOOKAHEAD
     if max(vertical, horizontal) <= bound:
         return vertical, horizontal
 
@@ -284,6 +283,11 @@ def optimize_order(board, rows, cols, costs, moves):
         # Удвоенная цена отличается от взвешенного числа сдвигов на константу.
         weights = _comparison_weights(costs[0] + costs[1], costs[2] + costs[3])
         simplified = _shorten_windows(board, rows, cols, simplified, weights, _policies(weights))
+    if min(rows, cols) >= 3 and len(simplified) >= 7:
+        from .order_window3 import WEIGHT_BOUND, improve_window3
+
+        weights = _comparison_weights(costs[0] + costs[1], costs[2] + costs[3], WEIGHT_BOUND)
+        simplified = improve_window3(board, rows, cols, simplified, weights)
     if len(simplified) == len(codes) and np.array_equal(simplified, codes):
         return moves
     return [(code >> 2, code & 3) for code in simplified.tolist()]

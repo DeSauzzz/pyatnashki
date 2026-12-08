@@ -184,6 +184,24 @@ class PuzzleWorkflowTests(TestCase):
         self.assertGreaterEqual(result.F, 1253)
         self.assertEqual(check_order(parse_text(result.text)).code, 0)
 
+    def test_large_order_window_improves_weighted_path_at_search_limit(self):
+        text = ("DATA\nSIZE 4 4\n3 11 4 8\n2 9 13 12\n5 = 7 14\n15 10 1 6\n/\n"
+                "COST\n1 1 1 2 /\n")
+        result = self.process(text, max_nodes=15_000, perimeter=True)
+        self.assertEqual(result.result, "найдено при лимите поиска")
+        self.assertGreaterEqual(result.F, 1439)
+        self.assertEqual(check_order(parse_text(result.text)).code, 0)
+
+    def test_weighted_pdb_proves_minimum_cost_and_steps_at_same_limit(self):
+        text = ("DATA\nSIZE 4 4\n= 6 10 5\n15 11 8 4\n9 12 1 3\n14 2 7 13\n/\n"
+                "COST\n1 1 1 2 /\n")
+        limited = self.process(text, max_nodes=500_000, perimeter=True)
+        self.assertEqual(limited.result, "найдено при лимите поиска")
+        result = self.process(text, max_nodes=500_000, perimeter=True, weighted_pdb=True)
+        self.assertEqual((result.result, result.cost, result.moves, result.F), ("решено", 64, 54, 1436))
+        self.assertGreater(result.F, limited.F)
+        self.assertEqual(check_order(parse_text(result.text)).code, 0)
+
     def test_beam_improves_the_score_and_preserves_the_proven_optimum(self):
         from pyatnashki.search_numba import search_bounded_4x4
         from pyatnashki.validator import validate_order
