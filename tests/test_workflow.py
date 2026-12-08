@@ -202,6 +202,37 @@ class PuzzleWorkflowTests(TestCase):
         self.assertGreater(result.F, limited.F)
         self.assertEqual(check_order(parse_text(result.text)).code, 0)
 
+    def test_weighted_pdb_disk_cache_reuses_frontiers_across_tariffs(self):
+        import os
+
+        import numpy as np
+
+        from pyatnashki import weighted_pdb
+
+        for cached in (weighted_pdb._frontiers, weighted_pdb.weighted_tables):
+            cached.cache_clear()
+            self.addCleanup(cached.cache_clear)
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, PYATNASHKI_PDB_CACHE_DIR=tmp):
+            first = weighted_pdb.weighted_tables(2, 3)
+            second = weighted_pdb.weighted_tables(7, 6)
+            path = Path(tmp) / weighted_pdb._CACHE_NAME
+            payload = path.read_bytes()
+            self.assertFalse(np.array_equal(first, second))
+            self.assertEqual(len(list(Path(tmp).iterdir())), 1)
+
+            weighted_pdb._frontiers.cache_clear()
+            weighted_pdb.weighted_tables.cache_clear()
+            with patch.object(weighted_pdb, "_build_frontier", side_effect=AssertionError):
+                np.testing.assert_array_equal(weighted_pdb.weighted_tables(7, 6), second)
+            self.assertEqual(path.read_bytes(), payload)
+
+            path.write_bytes(payload[:-1])
+            weighted_pdb._frontiers.cache_clear()
+            weighted_pdb.weighted_tables.cache_clear()
+            self.assertIsNone(weighted_pdb._load_frontiers(path))
+            np.testing.assert_array_equal(weighted_pdb.weighted_tables(2, 3), first)
+            self.assertEqual(path.read_bytes(), payload)
+
     def test_beam_improves_the_score_and_preserves_the_proven_optimum(self):
         from pyatnashki.search_numba import search_bounded_4x4
         from pyatnashki.validator import validate_order

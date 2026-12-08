@@ -6,9 +6,13 @@ import numpy as np
 from numba import njit
 
 from .ida_pdb import _neighbors
+from .pdb_cache import cache_path, read_table, write_table
 
 _PATTERNS = ((1, 2, 5, 6), (3, 4, 7, 8), (9, 10, 13, 14), (11, 12, 15))
 _INF = np.iinfo(np.int32).max
+_CACHE_NAME = "pdb-pareto-4443-v1.bin"
+_CACHE_SIGNATURE = (1, *(len(pattern) for pattern in _PATTERNS), *(tile for pattern in _PATTERNS for tile in pattern))
+_CACHE_MAX_BYTES = 16 << 20
 
 
 @njit(cache=True)
@@ -54,8 +58,54 @@ def _build_frontier(goal, tile_count, neighbors):
     return heads, records
 
 
+def _save_frontiers(path, tables):
+    header = np.array((*_CACHE_SIGNATURE, *(len(records) for _, records in tables)), dtype=np.int32)
+    parts = [header]
+    for heads, records in tables:
+        parts.extend((heads, records.ravel()))
+    payload = np.concatenate(parts).astype("<i4", copy=False).view(np.uint8)
+    write_table(path, payload)
+
+
+def _load_frontiers(path):
+    try:
+        size = path.stat().st_size - 4  # Префикс CRC32 задаёт общий формат кэша PDB.
+    except OSError:
+        return None
+    if not 0 < size <= _CACHE_MAX_BYTES or size % 4:
+        return None
+    payload = read_table(path, size)
+    if payload is None:
+        return None
+    data = payload.view("<i4").astype(np.int32, copy=False)
+    signature_end = len(_CACHE_SIGNATURE)
+    offset = signature_end + len(_PATTERNS)
+    if len(data) < offset or not np.array_equal(data[:signature_end], _CACHE_SIGNATURE):
+        return None
+
+    tables = []
+    for pattern, count in zip(_PATTERNS, data[signature_end:offset]):
+        head_end = offset + (1 << (4 * len(pattern)))
+        records_end = head_end + 3 * int(count)
+        if count <= 0 or records_end > len(data):
+            return None
+        heads = data[offset:head_end]
+        records = data[head_end:records_end].reshape(-1, 3)
+        links = records[:, 2]
+        if (np.any(heads < -1) or np.any(heads >= count) or np.any(records[:, :2] < 0)
+                or np.any(links < -1) or np.any(links >= np.arange(count))):
+            return None
+        tables.append((heads, records))
+        offset = records_end
+    return tables if offset == len(data) else None
+
+
 @lru_cache(maxsize=1)
 def _frontiers():
+    path = cache_path(_CACHE_NAME)
+    cached = _load_frontiers(path)
+    if cached is not None:
+        return cached
     neighbors = _neighbors()
     tables = []
     for pattern in _PATTERNS:
@@ -63,6 +113,7 @@ def _frontiers():
         for slot, tile in enumerate(pattern, 1):
             goal |= (tile - 1) << (4 * slot)
         tables.append(_build_frontier(goal, len(pattern), neighbors))
+    _save_frontiers(path, tables)
     return tables
 
 
