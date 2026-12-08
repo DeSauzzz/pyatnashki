@@ -167,6 +167,23 @@ class PuzzleWorkflowTests(TestCase):
         args = problem.board, tuple(problem.cost), 50_000
         self.assertEqual(search_bounded_4x4(*args), search_bounded_4x4(*args, compact=False))
 
+    def test_generated_order_optimization_erases_cycles_and_keeps_input_order(self):
+        from pyatnashki.order_optimize import optimize_order
+
+        text = "DATA\nSIZE 2 3\n1 2 3\n4 5 =\n/\nCOST\n1 9 3 5 /\nORDER\n5 R\n5 L\n/\n"
+        problem = parse_text(text)
+        self.assertEqual(optimize_order(problem.board, 2, 3, problem.cost, problem.order), [])
+        checked = self.process(text, perimeter=True)
+        self.assertEqual((checked.result, checked.moves, checked.cost, checked.F), ("ORDER корректен", 2, 8, 492))
+
+    def test_generated_order_optimization_increases_score_at_search_limit(self):
+        text = ("DATA\nSIZE 4 4\n1 15 14 8\n10 4 3 2\n6 7 12 5\n11 13 = 9\n/\n"
+                "COST\n0 0 7 9 /\n")
+        result = self.process(text, max_nodes=15_000, perimeter=True)
+        self.assertEqual(result.result, "найдено при лимите поиска")
+        self.assertGreaterEqual(result.F, 1253)
+        self.assertEqual(check_order(parse_text(result.text)).code, 0)
+
     def test_beam_improves_the_score_and_preserves_the_proven_optimum(self):
         from pyatnashki.search_numba import search_bounded_4x4
         from pyatnashki.validator import validate_order
