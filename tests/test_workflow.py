@@ -202,6 +202,17 @@ class PuzzleWorkflowTests(TestCase):
         self.assertGreater(result.F, limited.F)
         self.assertEqual(check_order(parse_text(result.text)).code, 0)
 
+    def test_easy_weighted_field_proves_optimum_before_building_tables(self):
+        text = ("DATA\nSIZE 4 4\n1 2 4 8\n10 = 6 3\n5 9 7 12\n13 14 11 15\n/\n"
+                "COST\n1 1 3 3 /\n")
+        with (patch("pyatnashki.search_numba.build_perimeter", side_effect=AssertionError),
+              patch("pyatnashki.weighted_pdb.prepare_weighted_pdb", side_effect=AssertionError)):
+            result = self.process(text, max_nodes=100_000, perimeter=True, weighted_pdb=True)
+
+        self.assertEqual((result.result, result.F, result.moves), ("решено", 1476, 12))
+        checked = check_order(parse_text(result.text))
+        self.assertEqual((checked.code, checked.P, checked.cost), (0, 15, 24))
+
     def test_weighted_pdb_reuses_frontier_to_improve_score_at_limit(self):
         text = ("DATA\nSIZE 4 4\n13 7 6 =\n9 14 11 10\n2 4 3 5\n15 8 12 1\n/\n"
                 "COST\n8 0 0 6 /\n")
