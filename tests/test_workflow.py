@@ -227,10 +227,18 @@ class PuzzleWorkflowTests(TestCase):
         options = dict(max_nodes=160_000, perimeter=True, weighted_pdb=True)
         baseline = self.process(text, **options)
         improved = self.process(text, refine_segments=True, **options)
-        self.assertEqual((baseline.F, improved.F, improved.moves), (1207, 1233, 77))
+        self.assertEqual((baseline.F, improved.F, improved.moves), (1207, 1236, 75))
         self.assertEqual(improved.result, "найдено при лимите поиска")
         checked = check_order(parse_text(improved.text))
         self.assertEqual((checked.code, checked.P, checked.F), (0, 15, improved.F))
+
+    def test_segment_combination_can_outperform_the_best_single_replacement(self):
+        from pyatnashki.order_segments import _combine_replacements
+
+        moves = list(range(8))
+        first = [(0, 4, (8, 3), [10]), (0, 2, (5, 1), [11])]
+        extra = [(2, 4, (4, 1), [12])]
+        self.assertEqual(_combine_replacements(moves, first, extra), [11, 12, 4, 5, 6, 7])
 
     def test_weighted_pdb_disk_cache_reuses_frontiers_across_tariffs(self):
         import os
