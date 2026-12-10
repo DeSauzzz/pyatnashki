@@ -1,4 +1,5 @@
 """Перепоиск участков готового ORDER между двумя состояниями поля 4 × 4."""
+from bisect import bisect_right
 from heapq import heappop, heappush
 
 import numpy as np
@@ -116,17 +117,10 @@ def _candidates(state, blank, costs, moves):
     return states, blanks, options
 
 
-def refine_order_segments(board, costs, moves, max_nodes):
-    """Пробует до пяти замен и возвращает лучший из допустимых маршрутов."""
-    if len(moves) < _SEGMENT_LENGTHS[0]:
-        return moves
-    encoded = np.fromiter(((tile << 2) | direction for tile, direction in moves), np.int32, count=len(moves))
-    states, blanks, options = _candidates(_pack(board, 4), board.index(0), costs, encoded)
-    limit = min(max_nodes, _NODE_BUDGET)
-    tried = []
-    best = moves
-    best_gain = (0, 0)
-    for _, _, start, end, cost in options:
+def _find_replacements(states, blanks, candidates, costs, limit, tried):
+    replacements = []
+    stop = len(tried) + _MAX_ATTEMPTS
+    for _, _, start, end, cost in candidates:
         if any(abs(start - a) < 5 and abs(end - b) < 5 for a, b in tried):
             continue
         tried.append((start, end))
@@ -134,9 +128,56 @@ def refine_order_segments(board, costs, moves, max_nodes):
         found, replacement = _cheaper_path(states[start], int(blanks[start]), states[end], costs, (cost, length), limit)
         if found:
             gain = cost - sum(costs[direction] for _, direction in replacement), length - len(replacement)
-            if gain > best_gain:
-                best_gain = gain
-                best = moves[:start] + replacement + moves[end:]
-        if len(tried) == _MAX_ATTEMPTS:
+            if gain > (0, 0):
+                replacements.append((start, end, gain, replacement))
+        if len(tried) == stop:
             break
-    return best
+    return replacements
+
+
+def _combine_replacements(moves, first, extra):
+    # Крайние состояния сохраняются, поэтому выигрыши непересекающихся замен складываются.
+    ordered = sorted(first + extra, key=lambda replacement: replacement[1])
+    ends = [end for _, end, _, _ in ordered]
+    plans = [((0, 0), [])]
+    for i, replacement in enumerate(ordered):
+        start, _, gain, _ = replacement
+        earlier_gain, earlier_picks = plans[bisect_right(ends, start, 0, i)]
+        combined = earlier_gain[0] + gain[0], earlier_gain[1] + gain[1]
+        best_so_far = plans[-1]
+        if combined > best_so_far[0]:
+            best_so_far = combined, earlier_picks + [replacement]
+        plans.append(best_so_far)
+
+    best_single = max(first, key=lambda replacement: replacement[2])
+    best_gain, chosen = plans[-1]
+    if best_gain == best_single[2]:
+        chosen = [best_single]
+    out = []
+    cursor = 0
+    for start, end, _, replacement in chosen:
+        out.extend(moves[cursor:start])
+        out.extend(replacement)
+        cursor = end
+    out.extend(moves[cursor:])
+    return out
+
+
+def refine_order_segments(board, costs, moves, max_nodes):
+    """Ищет более дешёвые участки и применяет совместимые замены."""
+    if len(moves) < _SEGMENT_LENGTHS[0]:
+        return moves
+    encoded = np.fromiter(((tile << 2) | direction for tile, direction in moves), np.int32, count=len(moves))
+    states, blanks, options = _candidates(_pack(board, 4), board.index(0), costs, encoded)
+    limit = min(max_nodes, _NODE_BUDGET)
+    tried = []
+    first = _find_replacements(states, blanks, options, costs, limit, tried)
+    if not first:
+        return moves
+
+    # Среди совместимых участков сначала пробуем те, где меньше оценка остаточной стоимости.
+    candidates = [option for option in options
+                  if any(option[3] <= start or option[2] >= end for start, end, _, _ in first)]
+    candidates.sort(key=lambda option: (option[1], option[0], option[2], option[3]))
+    extra = _find_replacements(states, blanks, candidates, costs, limit, tried)
+    return _combine_replacements(moves, first, extra)
