@@ -110,6 +110,22 @@ class PuzzleWorkflowTests(TestCase):
         self.assertEqual(checked.code, 0)
         self.assertEqual(checked.final, list(range(1, 16)) + [0])
 
+    def test_ida_transposition_collisions_preserve_proof_and_node_limit(self):
+        from pyatnashki.ida_pdb import _ida, _prepare_search
+        from pyatnashki.model import Problem
+
+        board = [6, 10, 4, 13, 2, 8, 1, 15, 3, 12, 0, 9, 14, 7, 5, 11]
+        state, *tables = _prepare_search(board, "6-6-3")
+        args = state, board.index(0), *tables
+        code, _, _, expanded = _ida(*args, 100, (2, 2))
+        self.assertEqual((code, expanded), (NODE_LIMIT, 100))
+
+        code, tiles, directions, _ = _ida(*args, 500_000, (2, 2))
+        self.assertEqual((code, len(tiles)), (SOLVED, 52))
+        problem = Problem(4, 4, board, [1] * 4, False, list(zip(tiles.tolist(), directions.tolist())))
+        checked = check_order(problem)
+        self.assertEqual((checked.code, checked.P), (0, 15))
+
     def test_hard_4x4_uses_ida_with_equal_axis_pair_costs(self):
         from pyatnashki import ida_pdb
 
