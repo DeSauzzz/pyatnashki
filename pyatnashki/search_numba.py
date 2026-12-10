@@ -17,6 +17,9 @@ from .walking import walking_ids, walking_table
 
 # В каждом 64-битном слове помещается 12 пятибитных номеров фишек.
 CELLS_PER_WORD = 12
+_WEIGHTED_PROBE_DISTANCE = 18
+_WEIGHTED_PROBE_STATES = 2_048
+_WEIGHTED_PROBE_MIN_LIMIT = 32_768
 
 
 @overload(_tile_at, inline="always")
@@ -294,11 +297,23 @@ def search_bounded_4x4(board, costs, max_nodes, *, compact=True, use_perimeter=F
 def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimeter=False, use_beam=True,
                           use_weighted_pdb=False):
     """Переиспользует подготовку при запуске второго варианта A*."""
+    blank = board.index(0)
+    probe_expanded = 0
+    if (use_perimeter or use_weighted_pdb) and max_nodes >= _WEIGHTED_PROBE_MIN_LIMIT:
+        distance = sum(abs(cell // 4 - (tile - 1) // 4) + abs(cell % 4 - (tile - 1) % 4)
+                       for cell, tile in enumerate(board) if tile)
+        if distance <= _WEIGHTED_PROBE_DISTANCE:
+            # Лёгкое поле может решиться до построения обратной таблицы и PDB.
+            code, moves, probe_expanded = search_compiled(board, blank, 4, 4, costs, _WEIGHTED_PROBE_STATES)
+            if code == SOLVED:
+                yield code, moves, probe_expanded, sum(costs[d] for _, d in moves)
+                return
+
     perimeter_limit = perimeter_size(max_nodes) if use_perimeter else 0
     perimeter = build_perimeter(costs, perimeter_limit) if perimeter_limit else None
     max_nodes -= perimeter_limit
     walking, ids = _walking_args(board)
-    args = (_pack(board, 4), board.index(0), 4, 4, costs)
+    args = (_pack(board, 4), blank, 4, 4, costs)
     tables = (4, np.uint64(15), _conflict_table_4x4(), walking, ids)
     seed_limit = min(max_nodes, 15_000)
     seed, cutoff, seed_expanded = [], None, 0
@@ -322,13 +337,14 @@ def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimete
         from .weighted_pdb import prepare_weighted_pdb
 
         weighted_args = prepare_weighted_pdb(board, costs)
-    result = _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, seed, cutoff, seed_expanded)
+    prepared_expanded = probe_expanded + seed_expanded
+    result = _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, seed, cutoff, prepared_expanded)
     yield result
     if (result[0] == NODE_LIMIT and weighted_args and perimeter is not None and seed_expanded
             and min(costs[0] + costs[1], costs[2] + costs[3]) > 0):
         phase_nodes = min(6_000, max(1, max_nodes // 15))
         yield _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args,
-                            seed, cutoff, seed_expanded, phase_nodes=phase_nodes)
+                            seed, cutoff, prepared_expanded, phase_nodes=phase_nodes)
 
 
 def _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, seed, cutoff, seed_expanded,
