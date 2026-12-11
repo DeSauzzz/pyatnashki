@@ -398,6 +398,27 @@ class PuzzleWorkflowTests(TestCase):
             self.assertEqual(len(table), size)
         self.assertEqual(build_perimeter.cache_info().misses, 4)
 
+    def test_perimeter_rescales_proportional_tariffs_with_exact_labels(self):
+        import numpy as np
+
+        from pyatnashki.perimeter import _build_perimeter, build_perimeter
+        from pyatnashki.search_numba import _perimeter_arrays
+
+        build_perimeter.cache_clear()
+        self.addCleanup(build_perimeter.cache_clear)
+        limit = 512
+        first = (0, 6, 15, 3)
+        second = (0, 4, 10, 2)
+        expected = _perimeter_arrays(_build_perimeter(second, limit))
+        original = build_perimeter(first, limit)
+        labels = _perimeter_arrays(original)
+        with patch("pyatnashki.perimeter._build_perimeter", side_effect=AssertionError):
+            actual = _perimeter_arrays(build_perimeter(second, limit))
+        for got, want in zip(actual, expected):
+            np.testing.assert_array_equal(got, want)
+        for got, want in zip(_perimeter_arrays(original), labels):
+            np.testing.assert_array_equal(got, want)
+
     def test_perimeter_improves_score_under_the_same_limit(self):
         text = ("DATA\nSIZE 4 4\n13 15 12 14\n7 10 = 9\n4 8 5 6\n11 2 1 3\n/\n"
                 "COST\n0 2 8 5 /\n")
