@@ -88,12 +88,16 @@ def _unit_pdb_key(state, unit_pdb):
     return key
 
 
+def _unit_pdb_distance(key, unit_pdb):
+    tables, _, _ = unit_pdb
+    mask = (1 << 24) - 1
+    return int(tables[0][key & mask]) + int(tables[1][(key >> 24) & mask]) + int(tables[2][key >> 48])
+
+
 def _walking_pdb_cost(key, remaining_steps, axes_cost, cheapest_pair, unit_pdb):
     if remaining_steps == 0:
         return axes_cost
-    tables, _, _ = unit_pdb
-    mask = (1 << 24) - 1
-    pdb_steps = int(tables[0][key & mask]) + int(tables[1][(key >> 24) & mask]) + int(tables[2][key >> 48])
+    pdb_steps = _unit_pdb_distance(key, unit_pdb)
     # Чётность числа ходов по каждой оси фиксирована. Оценка по осям
     # уже оплатила remaining_steps ходов, включая поправку на последний ход.
     extra_pairs = (max(0, pdb_steps - remaining_steps) + 1) // 2
