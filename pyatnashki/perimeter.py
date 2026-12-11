@@ -12,7 +12,7 @@ def perimeter_size(max_nodes):
     return min(20_000, max_nodes // 8)
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=4)
 @njit(cache=True)
 def build_perimeter(costs, limit):
     goal = np.uint64(0x0FEDCBA987654321)
