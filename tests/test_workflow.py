@@ -237,12 +237,24 @@ class PuzzleWorkflowTests(TestCase):
         text = ("DATA\nSIZE 4 4\n1 2 4 8\n10 = 6 3\n5 9 7 12\n13 14 11 15\n/\n"
                 "COST\n1 1 3 3 /\n")
         with (patch("pyatnashki.search_numba.build_perimeter", side_effect=AssertionError),
-              patch("pyatnashki.weighted_pdb.prepare_weighted_pdb", side_effect=AssertionError)):
-            result = self.process(text, max_nodes=100_000, perimeter=True, weighted_pdb=True)
+              patch("pyatnashki.weighted_pdb.prepare_weighted_pdb", side_effect=AssertionError),
+              patch("pyatnashki.parberry.weighted_parberry", side_effect=AssertionError)):
+            result = self.process(text, max_nodes=100_000, perimeter=True, weighted_pdb=True, parberry=True)
 
         self.assertEqual((result.result, result.F, result.moves), ("решено", 1476, 12))
         checked = check_order(parse_text(result.text))
         self.assertEqual((checked.code, checked.P, checked.cost), (0, 15, 24))
+
+    def test_parberry_returns_valid_weighted_route_after_node_limit(self):
+        text = ("DATA\nSIZE 4 4\n= 2 3 6\n5 7 10 8\n4 12 1 15\n13 11 14 9\n/\n"
+                "COST\n9 1 2 4 /\n")
+        options = dict(max_nodes=2500, perimeter=True, weighted_pdb=True)
+        self.assertEqual(self.process(text, **options).result, "превышен лимит узлов")
+        result = self.process(text, **options, parberry=True)
+        self.assertEqual(result.result, "найдено при лимите поиска")
+        self.assertEqual((result.F, result.moves, result.cost), (1263, 58, 237))
+        checked = check_order(parse_text(result.text))
+        self.assertEqual((checked.code, checked.P, checked.F), (0, 15, result.F))
 
     def test_weighted_pdb_reuses_frontier_to_improve_score_at_limit(self):
         text = ("DATA\nSIZE 4 4\n13 7 6 =\n9 14 11 10\n2 4 3 5\n15 8 12 1\n/\n"
