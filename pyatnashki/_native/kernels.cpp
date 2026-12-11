@@ -162,18 +162,25 @@ std::pair<int, Cost> walking_extra(Cost projection, const std::uint8_t *wd, cons
     }
     return {2 * bonus, std::min(pair[0], pair[1]) * bonus};
 }
-Cost combine(State s, int steps, Cost cost, Cost cheapest, const Tables &t) {
+int unit_shift(int tile, const Tables &tables) { return 24 * tables.groups[tile] + tables.shifts[tile]; }
+
+State unit_pdb_key(State state, const Tables &tables) {
+    State key = 0;
+    for (int cell = 0; cell < 16; ++cell) {
+        int tile = tile_at(state, cell);
+        if (tile) {
+            key |= State(cell) << unit_shift(tile, tables);
+        }
+    }
+    return key;
+}
+
+Cost combine(State key, int steps, Cost cost, Cost cheapest, const Tables &t) {
     if (!steps) {
         return cost;
     }
-    int keys[3]{};
-    for (int p = 0; p < 16; ++p) {
-        int tile = tile_at(s, p);
-        if (tile) {
-            keys[int(t.groups[tile])] |= p << t.shifts[tile];
-        }
-    }
-    int estimate = t.pdb0[keys[0]] + t.pdb1[keys[1]] + t.pdb2[keys[2]];
+    constexpr State mask = (State(1) << 24) - 1;
+    int estimate = t.pdb0[key & mask] + t.pdb1[(key >> 24) & mask] + t.pdb2[key >> 48];
     return cost + cheapest * ((std::max(0, estimate - steps) + 1) / 2);
 }
 Cost direction_cost(Cost cost, int blank, const std::array<Cost, 4> &prices) {
@@ -220,20 +227,24 @@ std::vector<Move> route(const Store &store, State state, int blank, const Flat *
     return moves;
 }
 
-template <bool Weighted> struct Entry {
+template <bool Weighted, bool Unit> struct Entry {
     Cost priority, steps, neg_depth, cost;
     State state, packed;
     std::conditional_t<Weighted, std::tuple<Cost, State, Cost>, std::tuple<>> projection;
+    [[no_unique_address]] std::conditional_t<Unit, State, std::tuple<>> unit_key;
     auto operator<=>(const Entry &) const = default;
-    Entry(Cost p, Cost s, Cost n, Cost c, State b, State l, Cost base, State key, Cost pcost)
+    Entry(Cost p, Cost s, Cost n, Cost c, State b, State l, Cost base, State key, Cost pcost, State unit)
         : priority(p), steps(s), neg_depth(n), cost(c), state(b), packed(l) {
         if constexpr (Weighted) {
             projection = {base, key, pcost};
         }
+        if constexpr (Unit) {
+            unit_key = unit;
+        }
     }
 };
 
-template <class Store, bool Weighted>
+template <class Store, bool Weighted, bool Unit>
 Result astar(State start, const Options &opts, const Tables &t, Move *output, int capacity) {
     const auto &costs = opts.costs;
     const auto *perim = static_cast<const Flat *>(t.perimeter);
@@ -303,15 +314,17 @@ Result astar(State start, const Options &opts, const Tables &t, Move *output, in
         }
         priority = std::max(priority, direction_cost(projection_cost, blank, costs));
     }
-    if (t.pdb0) {
-        priority = std::max(priority, combine(start, first_steps, first_cost, cheapest, t));
+    State unit_key = 0;
+    if constexpr (Unit) {
+        unit_key = unit_pdb_key(start, t);
+        priority = std::max(priority, combine(unit_key, first_steps, first_cost, cheapest, t));
     }
     Cost initial_lower = priority;
     int weight = opts.phase ? 3 : opts.weight, switch_at = opts.phase;
-    using Item = Entry<Weighted>;
+    using Item = Entry<Weighted, Unit>;
     std::vector<Item> queue;
     queue.emplace_back(priority * weight, first_steps * weight, 0, 0, start, packed, first_cost * weight,
-                       pdb_key, projection_cost);
+                       pdb_key, projection_cost, unit_key);
     const auto compare = std::greater<Item>{};
     State saved_goal = start;
     int saved_blank = 15, saved_steps = 0;
@@ -352,6 +365,9 @@ Result astar(State start, const Options &opts, const Tables &t, Move *output, in
         packed = entry.packed;
         if constexpr (Weighted) {
             std::tie(f_cost, pdb_key, projection_cost) = entry.projection;
+        }
+        if constexpr (Unit) {
+            unit_key = entry.unit_key;
         }
         blank = packed & ((1 << blank_bits) - 1);
         bool is_terminal = perim && (blank & terminal);
@@ -452,12 +468,17 @@ Result astar(State start, const Options &opts, const Tables &t, Move *output, in
                            t.weighted[group + ((pdb_key >> (16 * (shift / 16))) & 65535)];
                 next_priority = std::max(next_priority, next_cost + direction_cost(next_pc, dest, costs));
             }
-            if (t.pdb0 && !has_tail) {
-                if (has_cutoff && Rank(next_priority, estimated_steps) >= cutoff) {
-                    continue;
+            State next_unit_key = unit_key;
+            if constexpr (Unit) {
+                if (!has_tail) {
+                    if (has_cutoff && Rank(next_priority, estimated_steps) >= cutoff) {
+                        continue;
+                    }
+                    next_unit_key ^= State(blank ^ dest) << unit_shift(tile, t);
+                    next_priority =
+                        std::max(next_priority, combine(next_unit_key, estimated_steps - next_depth,
+                                                        estimated, cheapest, t));
                 }
-                next_priority = std::max(
-                    next_priority, combine(successor, estimated_steps - next_depth, estimated, cheapest, t));
             }
             if (has_cutoff) {
                 if (Rank(next_priority, estimated_steps) >= cutoff) {
@@ -494,7 +515,7 @@ Result astar(State start, const Options &opts, const Tables &t, Move *output, in
                 next_priority = next_cost + weight * (next_priority - next_cost);
             }
             queue.emplace_back(next_priority, estimated_steps, -next_depth, next_cost, successor, next_packed,
-                               estimated, next_key, next_pc);
+                               estimated, next_key, next_pc, next_unit_key);
             std::push_heap(queue.begin(), queue.end(), compare);
         }
     }
@@ -505,10 +526,13 @@ Result astar(State start, const Options &opts, const Tables &t, Move *output, in
 }
 template <class Store>
 Result dispatch(State start, const Options &opts, const Tables &t, Move *out, int capacity) {
-    if (t.weighted) {
-        return astar<Store, true>(start, opts, t, out, capacity);
+    if (t.pdb0) {
+        return astar<Store, true, true>(start, opts, t, out, capacity);
     }
-    return astar<Store, false>(start, opts, t, out, capacity);
+    if (t.weighted) {
+        return astar<Store, true, false>(start, opts, t, out, capacity);
+    }
+    return astar<Store, false, false>(start, opts, t, out, capacity);
 }
 
 extern "C" Result run_astar(State start, const Options *opts, const Tables *t, Move *out,

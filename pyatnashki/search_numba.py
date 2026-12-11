@@ -13,7 +13,7 @@ from .perimeter import build_perimeter, perimeter_size
 from .search import (DIRECTIONS, NODE_LIMIT, NOT_FOUND, SEED_WEIGHTS, SOLVED, _append_tail, _count,
                      _directional_cost, _estimate_line, _line_detours, _lookup, _new_best, _pdb_slide,
                      _pdb_start_cost, _queue_entry, _queue_metadata, _reconstruct, _reserve, _reweight_queue,
-                     _save, _search, _slide, _tail_label, _tile_at, _walking_extra, _walking_pdb_cost)
+                     _save, _search, _slide, _tail_label, _tile_at, _unit_pdb_key, _walking_extra, _walking_pdb_cost)
 from .walking import walking_ids, walking_table
 
 # В каждом 64-битном слове помещается 12 пятибитных номеров фишек.
@@ -25,6 +25,12 @@ _WEIGHTED_PROBE_MIN_LIMIT = 32_768
 
 @overload(_tile_at, inline="always")
 def _tile_at_overload(state, cell, width, mask):
+    if isinstance(state, types.BaseTuple) and len(state) == 3:
+        def tile_at_three_words(state, cell, width, mask):
+            word = state[2 - cell // CELLS_PER_WORD]
+            return (word >> ((cell % CELLS_PER_WORD) * width)) & mask
+
+        return tile_at_three_words
     if isinstance(state, types.BaseTuple):
         def tile_at_pair(state, cell, width, mask):
             word = state[cell // CELLS_PER_WORD]
@@ -36,6 +42,19 @@ def _tile_at_overload(state, cell, width, mask):
 
 @overload(_slide)
 def _slide_overload(state, tile, origin, dest, width):
+    if isinstance(state, types.BaseTuple) and len(state) == 3:
+        def slide_three_words(state, tile, origin, dest, width):
+            high, middle, low = state
+            origin_bits = tile << ((origin % CELLS_PER_WORD) * width)
+            dest_bits = tile << ((dest % CELLS_PER_WORD) * width)
+            origin_word = origin // CELLS_PER_WORD
+            dest_word = dest // CELLS_PER_WORD
+            low ^= (origin_bits if origin_word == 0 else np.uint64(0)) ^ (dest_bits if dest_word == 0 else np.uint64(0))
+            middle ^= (origin_bits if origin_word == 1 else np.uint64(0)) ^ (dest_bits if dest_word == 1 else np.uint64(0))
+            high ^= (origin_bits if origin_word == 2 else np.uint64(0)) ^ (dest_bits if dest_word == 2 else np.uint64(0))
+            return high, middle, low
+
+        return slide_three_words
     if isinstance(state, types.BaseTuple):
         def slide_pair(state, tile, origin, dest, width):
             low, high = state
@@ -77,30 +96,45 @@ register_jitable(_line_detours)
 register_jitable(_reconstruct)
 register_jitable(_reweight_queue)
 register_jitable(inline="always")(_walking_extra)
-register_jitable(_walking_pdb_cost)
+register_jitable(_unit_pdb_key)
+register_jitable(inline="always")(_walking_pdb_cost)
 register_jitable(inline="always")(_directional_cost)
 
 
 @overload(_queue_entry, inline="always")
-def _queue_entry_overload(priority, steps, neg_depth, cost, state, blank, base_cost, key, projection_cost, weighted_pdb):
+def _queue_entry_overload(priority, steps, neg_depth, cost, state, blank, base_cost, key, projection_cost,
+                          weighted_pdb, unit_key, unit_pdb):
     if isinstance(weighted_pdb, types.NoneType):
         return _queue_entry
 
-    def entry(priority, steps, neg_depth, cost, state, blank, base_cost, key, projection_cost, weighted_pdb):
-        return priority, steps, neg_depth, cost, state, blank, base_cost, key, projection_cost
+    if isinstance(unit_pdb, types.NoneType):
+        def entry(priority, steps, neg_depth, cost, state, blank, base_cost, key, projection_cost,
+                  weighted_pdb, unit_key, unit_pdb):
+            return priority, steps, neg_depth, cost, state, blank, base_cost, key, projection_cost
 
-    return entry
+        return entry
+
+    def entry_with_unit_key(priority, steps, neg_depth, cost, state, blank, base_cost, key, projection_cost,
+                            weighted_pdb, unit_key, unit_pdb):
+        return priority, steps, neg_depth, cost, state, blank, base_cost, key, projection_cost, unit_key
+
+    return entry_with_unit_key
 
 
 @overload(_queue_metadata, inline="always")
 def _queue_metadata_overload(entry):
     if len(entry) == 6:
         return _queue_metadata
+    if len(entry) == 9:
+        def metadata(entry):
+            return entry[6], entry[7], entry[8], 0
 
-    def metadata(entry):
-        return entry[6], entry[7], entry[8]
+        return metadata
 
-    return metadata
+    def metadata_with_unit_key(entry):
+        return entry[6], entry[7], entry[8], entry[9]
+
+    return metadata_with_unit_key
 
 
 @overload(_pdb_start_cost, inline="always")
@@ -272,6 +306,11 @@ def search_compiled(board, blank, rows, cols, costs, max_nodes):
     if len(board) <= 16:
         width = 4
         state = _pack(board, width)
+    elif len(board) > 2 * CELLS_PER_WORD:
+        width = 5
+        # Старшее слово первым сохраняет порядок целочисленных ключей Python.
+        state = tuple(_pack(board[start:start + CELLS_PER_WORD], width)
+                      for start in (2 * CELLS_PER_WORD, CELLS_PER_WORD, 0))
     else:
         width = 5
         state = (_pack(board[:CELLS_PER_WORD], width), _pack(board[CELLS_PER_WORD:], width))
@@ -323,7 +362,7 @@ def search_bounded_4x4(board, costs, max_nodes, *, compact=True, use_perimeter=F
 
 
 def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimeter=False, use_beam=True,
-                          use_weighted_pdb=False):
+                          use_weighted_pdb=False, incumbent=None, incumbent_rank=None):
     """Переиспользует подготовку при запуске второго варианта A*."""
     blank = board.index(0)
     probe_expanded = 0
@@ -372,6 +411,14 @@ def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimete
 
             unit_pdb = cached_unit_pdb()
     prepared_expanded = probe_expanded + seed_expanded
+    if incumbent_rank is not None and incumbent_rank[0] <= maxsize and (cutoff is None or incumbent_rank < cutoff):
+        # Дополнительный точный проход использует уже проверенную верхнюю границу.
+        exact = _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, incumbent,
+                              incumbent_rank, prepared_expanded, unit_pdb=unit_pdb)
+        if exact[0] == SOLVED:
+            yield exact
+            return
+        prepared_expanded = exact[2]
     if unit_pdb is not None:
         exact = _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, seed, cutoff,
                               prepared_expanded, unit_pdb=unit_pdb)

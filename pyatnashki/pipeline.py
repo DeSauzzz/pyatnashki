@@ -1,6 +1,7 @@
 """Обработка одного тестового файла: разбор, проверка или решение."""
 import os
 import time
+from pathlib import Path
 
 from . import output
 from .config import DEFAULT_PDB, TILE_SCORE
@@ -32,12 +33,12 @@ def _check_mode(prob, res):
 
 
 def _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, perimeter, weighted_pdb, portfolio,
-                refine_segments, parberry):
+                refine_segments, parberry, incumbent):
     lower_cost = None
-    if best_effort or perimeter or weighted_pdb or portfolio or refine_segments or parberry:
+    if best_effort or perimeter or weighted_pdb or portfolio or refine_segments or parberry or incumbent is not None:
         code, moves, expanded, lower_cost = solve_best_effort(
             prob, max_nodes, ida_workers=ida_workers, pdb=pdb, perimeter=perimeter, weighted_pdb=weighted_pdb,
-            portfolio=portfolio, refine_segments=refine_segments, parberry=parberry)
+            portfolio=portfolio, refine_segments=refine_segments, parberry=parberry, incumbent=incumbent)
     else:
         code, moves, expanded = solve_optimal(prob, max_nodes, ida_workers=ida_workers, pdb=pdb)
     if code == NOT_FOUND:
@@ -66,8 +67,24 @@ def _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, perimeter, 
             res.text += f"-- При лимите поиска {max_nodes} {proof}.\n"
 
 
+def _saved_order(path, source, problem):
+    path = Path(path)
+    if path.is_dir():
+        path = path / f"{Path(source).stem}_result.txt"
+    try:
+        previous = parse_file(path)
+    except (FormatError, OSError):
+        return None
+    if not previous.order or (previous.N, previous.M, previous.board, previous.cost) != (
+        problem.N, problem.M, problem.board, problem.cost
+    ):
+        return None
+    checked = validate_order(problem, previous.order)
+    return previous.order if not checked.code and checked.P == problem.tiles else None
+
+
 def process_file(path, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, best_effort=False, perimeter=False,
-                 weighted_pdb=False, portfolio=False, refine_segments=False, parberry=False):
+                 weighted_pdb=False, portfolio=False, refine_segments=False, parberry=False, incumbent=None):
     """Возвращает TestResult; текст файла результата - в поле text."""
     t0 = time.perf_counter()
     res = TestResult(test=os.path.basename(path))
@@ -80,7 +97,8 @@ def process_file(path, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, best_effort
         if prob.order is not None:
             _check_mode(prob, res)
         else:
+            previous = _saved_order(incumbent, path, prob) if incumbent is not None else None
             _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, perimeter, weighted_pdb,
-                        portfolio, refine_segments, parberry)
+                        portfolio, refine_segments, parberry, previous)
     res.time = f"{time.perf_counter() - t0:.3f}"
     return res
