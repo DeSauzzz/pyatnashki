@@ -6,6 +6,7 @@ from numba import njit
 
 from . import pdb78
 from .config import DEFAULT_PDB
+from .native_search import active_native
 from .pdb_cache import PDBCacheError, cache_path, read_table, write_table
 from .search import NODE_LIMIT, NOT_FOUND, SOLVED
 from .search_numba import search_compiled
@@ -302,6 +303,11 @@ def _prepare_search(board, pdb):
 
 def search_ida(board, blank, max_nodes, *, pdb=DEFAULT_PDB):
     state, keys, tables, offsets, neighbors, groups, shifts = _prepare_search(board, pdb)
+    backend = active_native()
+    if backend is not None and pdb != "7-8":
+        result = backend.ida(state, blank, keys, tables, groups, shifts, max_nodes)
+        if result is not None:
+            return result
     cache = None
     if max_nodes >= _TRANSPOSITION_MIN_BUDGET:
         cache = (14, 4) if pdb == "7-8" else (17, 6)
