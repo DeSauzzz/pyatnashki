@@ -1,6 +1,9 @@
 """Точные пути к цели, построенные обратным поиском."""
+from dataclasses import dataclass
 from functools import lru_cache
 from heapq import heappop, heappush
+from math import gcd
+from weakref import WeakValueDictionary
 
 import numpy as np
 from numba import njit
@@ -46,4 +49,41 @@ def _build_perimeter(costs, limit, goal=np.uint64(0x0FEDCBA987654321), side=4):
     return settled
 
 
-build_perimeter = lru_cache(maxsize=4)(_build_perimeter)
+@njit(cache=True)
+def _rescale(table, source, target):
+    return {state: (cost // source * target, steps, direction)
+            for state, (cost, steps, direction) in table.items()}
+
+
+@dataclass
+class _CachedPerimeter:
+    table: object
+    scale: int
+
+
+# Индекс тарифов не удерживает таблицы, вытесненные из основного кэша.
+_recent_profiles = WeakValueDictionary()
+
+
+@lru_cache(maxsize=4)
+def _cached_perimeter(costs, limit):
+    scale = gcd(*costs) or 1
+    profile = costs if scale == 1 else tuple(cost // scale for cost in costs)
+    key = profile, limit
+    previous = _recent_profiles.get(key)
+    if previous is None:
+        table = _build_perimeter(costs, limit)
+    else:
+        # Общий множитель сохраняет порядок Дейкстры, включая равные метки.
+        table = _rescale(previous.table, previous.scale, scale)
+    entry = _CachedPerimeter(table, scale)
+    _recent_profiles[key] = entry
+    return entry
+
+
+def build_perimeter(costs, limit):
+    return _cached_perimeter(costs, limit).table
+
+
+build_perimeter.cache_clear = _cached_perimeter.cache_clear
+build_perimeter.cache_info = _cached_perimeter.cache_info
