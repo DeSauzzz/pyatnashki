@@ -11,7 +11,8 @@ from .beam import beam_path
 from .compact import allocate_storage, grow_storage, slot_for
 from .native_search import active_native
 from .perimeter import build_perimeter, perimeter_size
-from .search import (DIRECTIONS, NODE_LIMIT, NOT_FOUND, SEED_WEIGHTS, SOLVED, _append_tail, _count,
+from .search import (DIRECTIONS, NODE_LIMIT, NOT_FOUND, SEED_WEIGHTS, SOLVED, _capture_frontier, _append_tail, _count,
+                     _WALK_INDEX_BITS, _WALK_INDEX_MASK, _WALK_SHIFT,
                      _directional_cost, _estimate_line, _fixed_cost_steps, _line_detours, _lookup, _new_best, _pdb_slide,
                      _pack_unit_keys, _pdb_start_cost, _queue_entry, _queue_metadata, _reconstruct, _reserve, _reweight_queue,
                      _save, _search, _slide, _tail_label, _tile_at, _unit_pdb_distance, _unit_pdb_key,
@@ -163,6 +164,31 @@ def _queue_metadata_overload(entry):
         return entry[6], entry[7], entry[8], entry[9]
 
     return metadata_with_unit_key
+
+
+@register_jitable
+def _append_frontier_entry(entry, best, roots):
+    priority, steps, neg_depth, cost, state, packed_blank = entry[:6]
+    known, depth, _, _ = _lookup(best, state)
+    if (cost, -neg_depth) != (known, depth):
+        return
+    _, key, projection_cost, unit_keys = _queue_metadata(entry)
+    walking = packed_blank >> _WALK_SHIFT
+    ids = walking & _WALK_INDEX_MASK, (walking >> _WALK_INDEX_BITS) & _WALK_INDEX_MASK
+    roots.append((priority, steps, state, packed_blank & 15, cost, depth, ids, key, projection_cost, unit_keys))
+
+
+@overload(_capture_frontier)
+def _capture_frontier_overload(queue, active, best, target):
+    def capture(queue, active, best, target):
+        roots, storage = target
+        storage.append(best)
+        for entry in queue:
+            _append_frontier_entry(entry, best, roots)
+        # A* мог исчерпать лимит посреди раскрытия извлечённого узла.
+        _append_frontier_entry(active, best, roots)
+
+    return capture
 
 
 @overload(_pdb_start_cost, inline="always")
@@ -366,7 +392,7 @@ def _perimeter_arrays(perimeter):
 
 def _run_weighted(args, max_nodes, tables, *, weight=None, cutoff=None, keep_candidate=False, compact=False,
                   perimeter=None, weighted_args=(), unit_pdb=None, phase_nodes=None, reflected_pdb=None,
-                  fixed_pairs=None):
+                  fixed_pairs=None, frontier=None):
     backend = active_native()
     if backend is not None and reflected_pdb is None and fixed_pairs is None:
         result = backend.astar(args, max_nodes, tables, weight=weight, cutoff=cutoff, keep_candidate=keep_candidate,
@@ -381,7 +407,7 @@ def _run_weighted(args, max_nodes, tables, *, weight=None, cutoff=None, keep_can
         weighted_args = (*weighted_args, phase_nodes)
     return _search_jit(*args, max_nodes, *tables, weight, cutoff, keep_candidate, storage,
                        perimeter, *weighted_args, unit_pdb=unit_pdb, reflected_pdb=reflected_pdb,
-                       fixed_pairs=fixed_pairs)
+                       fixed_pairs=fixed_pairs, frontier=frontier)
 
 
 def search_bounded_4x4(board, costs, max_nodes, *, compact=True, use_perimeter=False, use_beam=True,
@@ -392,7 +418,8 @@ def search_bounded_4x4(board, costs, max_nodes, *, compact=True, use_perimeter=F
 
 
 def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimeter=False, use_beam=True,
-                          use_weighted_pdb=False, incumbent=None, incumbent_rank=None, reflect=False):
+                          use_weighted_pdb=False, incumbent=None, incumbent_rank=None, reflect=False,
+                          continuation=None):
     """Переиспользует подготовку при запуске второго варианта A*."""
     blank = board.index(0)
     probe_expanded = 0
@@ -453,12 +480,21 @@ def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimete
         if reflect:
             from .ida_pdb import reflected_unit_mapping
 
+            reflected = (unit_pdb[0], *reflected_unit_mapping())
+            frontier = None
+            if continuation is not None and perimeter is not None:
+                from .ida_frontier import prepare_frontier
+
+                frontier = prepare_frontier()
             exact = _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, seed, cutoff,
-                                  prepared_expanded, unit_pdb=unit_pdb,
-                                  reflected_pdb=(unit_pdb[0], *reflected_unit_mapping()))
+                                  prepared_expanded, unit_pdb=unit_pdb, reflected_pdb=reflected, frontier=frontier)
             if exact[0] == SOLVED:
                 yield exact
                 return
+            if frontier is not None and len(frontier[0]):
+                continuation.append((frontier[0], frontier[1][0], costs, walking, perimeter, weighted_args[0], unit_pdb,
+                                     reflected))
+            del frontier
             prepared_expanded = exact[2]
         exact = _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, seed, cutoff,
                               prepared_expanded, unit_pdb=unit_pdb)
@@ -479,7 +515,7 @@ def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimete
 
 
 def _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, seed, cutoff, seed_expanded,
-                  *, unit_pdb=None, phase_nodes=None, reflected_pdb=None, fixed_pairs=None):
+                  *, unit_pdb=None, phase_nodes=None, reflected_pdb=None, fixed_pairs=None, frontier=None):
     search_cutoff = cutoff
     if phase_nodes is not None and cutoff is None:
         search_cutoff = (maxsize, maxsize)
@@ -487,6 +523,7 @@ def _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, se
         args, max_nodes, tables, cutoff=search_cutoff, keep_candidate=True, compact=compact,
         perimeter=perimeter, weighted_args=weighted_args, unit_pdb=unit_pdb, phase_nodes=phase_nodes,
         reflected_pdb=reflected_pdb, fixed_pairs=fixed_pairs,
+        frontier=frontier,
     )
     if cutoff is not None:
         if code == NOT_FOUND:

@@ -82,9 +82,10 @@ def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perime
             incumbent = None
     portfolio = portfolio or weighted_ida
     perimeter = perimeter or portfolio
+    continuation = [] if weighted_ida and max_nodes <= 500_000 else None
     passes = search_bounded_passes(prob.board, costs, max_nodes, use_perimeter=perimeter,
                                   use_weighted_pdb=weighted_pdb or portfolio, incumbent=incumbent,
-                                  incumbent_rank=incumbent_rank, reflect=portfolio)
+                                  incumbent_rank=incumbent_rank, reflect=portfolio, continuation=continuation)
     result = next(passes)
     if result[0] != NODE_LIMIT:
         return result
@@ -130,13 +131,34 @@ def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perime
             result = _best_valid_result(prob, result, (SOLVED, candidate, expanded + visited, lower_cost))
     code, moves, expanded, lower_cost = result
     if weighted_ida and not free_axis and code == NODE_LIMIT:
-        from .weighted_ida import search_weighted_ida
-
-        status, candidate, visited, bound = search_weighted_ida(prob.board, costs, max_nodes, moves, lower_cost)
-        expanded += visited
-        bound = max(lower_cost, bound)
-        result = _best_valid_result(prob, (code, moves, expanded, bound), (status, candidate, expanded, bound))
+        result = _continue_weighted_ida(prob, costs, max_nodes, result, continuation)
     return result
+
+
+def _continue_weighted_ida(prob, costs, max_nodes, result, continuation):
+    from .weighted_ida import search_weighted_ida
+
+    _, moves, _, lower_cost = result
+    handed_off = bool(continuation)
+    if handed_off:
+        from .ida_frontier import continue_frontier
+
+        trial = continue_frontier(continuation.pop(), max_nodes, moves, lower_cost)
+        result = _apply_search_result(prob, result, trial)
+        if result[0] == SOLVED:
+            return result
+
+    # Сохраняем прежний маршрут и порядок обхода при исчерпании бюджета передачи.
+    trial = search_weighted_ida(prob.board, costs, max_nodes, moves, lower_cost, use_proofs=not handed_off)
+    return _apply_search_result(prob, result, trial)
+
+
+def _apply_search_result(prob, result, trial):
+    code, moves, expanded, lower_cost = result
+    status, candidate, visited, bound = trial
+    expanded += visited
+    bound = max(lower_cost, bound)
+    return _best_valid_result(prob, (code, moves, expanded, bound), (status, candidate, expanded, bound))
 
 
 def _optimize_limited_path(prob, costs, result):
