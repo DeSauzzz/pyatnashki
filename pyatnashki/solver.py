@@ -56,7 +56,7 @@ def solve_optimal(prob: Problem, max_nodes: int, *, ida_workers=1, pdb=DEFAULT_P
 
 
 def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perimeter=False, weighted_pdb=False,
-                      portfolio=False, refine_segments=False, parberry=False, incumbent=None):
+                      portfolio=False, refine_segments=False, parberry=False, incumbent=None, weighted_ida=False):
     """К результату поиска добавляет нижнюю границу стоимости при остановке."""
     costs = tuple(prob.cost)
     if (prob.N != 4 or prob.M != 4 or costs[0] + costs[1] == costs[2] + costs[3]
@@ -80,6 +80,7 @@ def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perime
             incumbent_rank = (score.cost, len(incumbent))
         else:
             incumbent = None
+    portfolio = portfolio or weighted_ida
     perimeter = perimeter or portfolio
     passes = search_bounded_passes(prob.board, costs, max_nodes, use_perimeter=perimeter,
                                   use_weighted_pdb=weighted_pdb or portfolio, incumbent=incumbent,
@@ -127,6 +128,14 @@ def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perime
         result = code, moves, expanded + visited, lower_cost
         if proof == SOLVED:
             result = _best_valid_result(prob, result, (SOLVED, candidate, expanded + visited, lower_cost))
+    code, moves, expanded, lower_cost = result
+    if weighted_ida and not free_axis and code == NODE_LIMIT:
+        from .weighted_ida import search_weighted_ida
+
+        status, candidate, visited, bound = search_weighted_ida(prob.board, costs, max_nodes, moves, lower_cost)
+        expanded += visited
+        bound = max(lower_cost, bound)
+        result = _best_valid_result(prob, (code, moves, expanded, bound), (status, candidate, expanded, bound))
     return result
 
 

@@ -34,6 +34,8 @@ def main(argv=None):
                     help="включить best-effort с дополнительной PDB 4–4–4–3 на взвешенном поле 4 × 4")
     ap.add_argument("--portfolio", action="store_true",
                     help="сравнить варианты поиска на взвешенном поле 4 × 4 и доказать минимум ходов при возможности")
+    ap.add_argument("--weighted-ida", action="store_true",
+                    help="после лимита портфеля уточнить решение взвешенного поля 4 × 4 с помощью IDA*")
     ap.add_argument("--refine-segments", action="store_true",
                     help="после исчерпания лимита попробовать удешевить участки найденного пути на поле 4 × 4")
     ap.add_argument("--parberry", action="store_true",
@@ -78,7 +80,7 @@ def _run(args):
                            best_effort=args.best_effort, perimeter=args.perimeter,
                            weighted_pdb=args.weighted_pdb, portfolio=args.portfolio,
                            refine_segments=args.refine_segments, parberry=args.parberry, incumbent=args.incumbent,
-                           batch_3x3=args.batch_3x3)
+                           batch_3x3=args.batch_3x3, weighted_ida=args.weighted_ida)
         name = os.path.splitext(os.path.basename(path))[0] + "_result.txt"
         with open(os.path.join(outdir, name), "w", encoding="utf-8") as f:
             f.write(res.text)
