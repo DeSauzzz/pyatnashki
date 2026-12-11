@@ -2,6 +2,7 @@
 import argparse
 import os
 import time
+from pathlib import Path
 
 from .config import DEFAULT_MAX_NODES, DEFAULT_PDB, PDB_CHOICES
 from .native_search import NativeSearchError, native_backend
@@ -37,6 +38,7 @@ def main(argv=None):
                     help="после исчерпания лимита попробовать удешевить участки найденного пути на поле 4 × 4")
     ap.add_argument("--parberry", action="store_true",
                     help="после исчерпания лимита сравнить найденный ORDER со сборкой Парберри на взвешенном поле 4 × 4")
+    ap.add_argument("--incumbent", type=Path, help="файл с прежним ORDER или каталог прежних результатов для 4 × 4")
     ap.add_argument("--native", action="store_true",
                     help="использовать C++ для взвешенного A* и последовательного IDA* 6–6–3 на поле 4 × 4")
     ap.add_argument("--ida-workers", type=int, default=1,
@@ -44,6 +46,10 @@ def main(argv=None):
     ap.add_argument("--pdb", choices=PDB_CHOICES, default=DEFAULT_PDB,
                     help="разбиение фишек для IDA* (по умолчанию 6-6-3)")
     args = ap.parse_args(argv)
+    if args.incumbent is not None and not args.incumbent.exists():
+        ap.error(f"не найден файл или каталог прежних результатов: {args.incumbent}")
+    if args.incumbent is not None and os.path.isdir(args.input) and not args.incumbent.is_dir():
+        ap.error("при обработке каталога --incumbent должен указывать на каталог")
     if args.ida_workers < 1:
         ap.error("--ida-workers должен быть положительным числом")
     if args.ida_workers > 1:
@@ -69,7 +75,7 @@ def _run(args):
         res = process_file(path, args.max_nodes, ida_workers=args.ida_workers, pdb=args.pdb,
                            best_effort=args.best_effort, perimeter=args.perimeter,
                            weighted_pdb=args.weighted_pdb, portfolio=args.portfolio,
-                           refine_segments=args.refine_segments, parberry=args.parberry)
+                           refine_segments=args.refine_segments, parberry=args.parberry, incumbent=args.incumbent)
         name = os.path.splitext(os.path.basename(path))[0] + "_result.txt"
         with open(os.path.join(outdir, name), "w", encoding="utf-8") as f:
             f.write(res.text)

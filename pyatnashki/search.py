@@ -77,23 +77,23 @@ def _walking_extra(projection, distances, pair_costs, bonus):
     return 2 * bonus, min(pair_costs) * bonus
 
 
-def _walking_pdb_cost(state, remaining_steps, axes_cost, cheapest_pair, unit_pdb):
-    if remaining_steps == 0:
-        return axes_cost
-    tables, groups, shifts = unit_pdb
-    first = second = third = 0
+def _unit_pdb_key(state, unit_pdb):
+    _, groups, shifts = unit_pdb
+    key = 0
+    # В 60 битах хранятся позиции 15 фишек, по 24 бита на большую группу.
     for cell in range(16):
         tile = _tile_at(state, cell, 4, 15)
         if tile:
-            position = cell << shifts[tile]
-            group = groups[tile]
-            if group == 0:
-                first |= position
-            elif group == 1:
-                second |= position
-            else:
-                third |= position
-    pdb_steps = int(tables[0][first]) + int(tables[1][second]) + int(tables[2][third])
+            key |= cell << (24 * int(groups[tile]) + int(shifts[tile]))
+    return key
+
+
+def _walking_pdb_cost(key, remaining_steps, axes_cost, cheapest_pair, unit_pdb):
+    if remaining_steps == 0:
+        return axes_cost
+    tables, _, _ = unit_pdb
+    mask = (1 << 24) - 1
+    pdb_steps = int(tables[0][key & mask]) + int(tables[1][(key >> 24) & mask]) + int(tables[2][key >> 48])
     # Чётность числа ходов по каждой оси фиксирована. Оценка по осям
     # уже оплатила remaining_steps ходов, включая поправку на последний ход.
     extra_pairs = (max(0, pdb_steps - remaining_steps) + 1) // 2
@@ -128,23 +128,24 @@ def _append_tail(perimeter, state, blank, width, mask, moves):
     pass
 
 
-def _queue_entry(priority, steps, neg_depth, cost, state, blank, base_cost, key, projection_cost, weighted_pdb):
+def _queue_entry(priority, steps, neg_depth, cost, state, blank, base_cost, key, projection_cost,
+                 weighted_pdb, unit_key, unit_pdb):
     return priority, steps, neg_depth, cost, state, blank
 
 
 def _queue_metadata(entry):
-    return entry[0], 0, 0
+    return entry[0], 0, 0, 0
 
 
-def _reweight_queue(queue, old_weight, weight, weighted_pdb):
+def _reweight_queue(queue, old_weight, weight, weighted_pdb, unit_pdb):
     for i, entry in enumerate(queue):
         priority, steps, neg_depth, cost, state, blank = entry[:6]
-        base_cost, key, projection_cost = _queue_metadata(entry)
+        base_cost, key, projection_cost, unit_key = _queue_metadata(entry)
         priority = cost + weight * ((priority - cost) // old_weight)
         steps = weight * ((steps + neg_depth) // old_weight) - neg_depth
         base_cost = cost + weight * ((base_cost - cost) // old_weight)
         queue[i] = _queue_entry(priority, steps, neg_depth, cost, state, blank,
-                                base_cost, key, projection_cost, weighted_pdb)
+                                base_cost, key, projection_cost, weighted_pdb, unit_key, unit_pdb)
     heapify(queue)
 
 
@@ -187,7 +188,7 @@ def shortest_path(board, rows, cols, costs, max_nodes, *, ida_workers=1, pdb=DEF
     if direct is not None:
         return direct
 
-    if n <= 24 and 0 <= max_nodes <= maxsize and cost_bound(rows, cols, max_nodes, costs) <= maxsize:
+    if n <= 32 and 0 <= max_nodes <= maxsize and cost_bound(rows, cols, max_nodes, costs) <= maxsize:
         # Начало и цель фиксируют разность ходов в каждой противоположной
         # паре. При равных суммах цен стоимость зависит только от длины
         # и не убывает с ней, поэтому кратчайший путь решает обе задачи.
@@ -299,8 +300,10 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
     priority = first_cost
     if weighted_pdb is not None:
         priority = max(priority, _directional_cost(projection_cost, blank, costs))
+    unit_key = 0
     if unit_pdb is not None:
-        priority = max(priority, _walking_pdb_cost(start, first_steps, first_cost, cheapest_pair, unit_pdb))
+        unit_key = _unit_pdb_key(start, unit_pdb)
+        priority = max(priority, _walking_pdb_cost(unit_key, first_steps, first_cost, cheapest_pair, unit_pdb))
     initial_lower = priority
     active_weight = 1 if weight is None else weight
     if phase_nodes is not None:
@@ -312,7 +315,7 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
     first_cost *= active_weight
     first_steps *= active_weight
     queue = [_queue_entry(priority, first_steps, 0, 0, start, packed_blank,
-                          first_cost, pdb_key, projection_cost, weighted_pdb)]
+                          first_cost, pdb_key, projection_cost, weighted_pdb, unit_key, unit_pdb)]
     expanded = 0
     moves = _reconstruct(best, start, blank, width, mask)
     saved_goal = start
@@ -322,12 +325,12 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
     while queue:
         if phase_nodes is not None and active_weight > 1 and expanded >= switch_at:
             # Перестраиваем только очередь. Лучшие пути до состояний сохраняются.
-            _reweight_queue(queue, active_weight, active_weight - 1, weighted_pdb)
+            _reweight_queue(queue, active_weight, active_weight - 1, weighted_pdb, unit_pdb)
             active_weight -= 1
             switch_at = expanded + phase_nodes
         entry = heappop(queue)
         priority, f_steps, neg_depth, cost, state, packed_blank = entry[:6]
-        f_cost, pdb_key, projection_cost = _queue_metadata(entry)
+        f_cost, pdb_key, projection_cost, unit_key = _queue_metadata(entry)
         blank = packed_blank & _BLANK_MASK
         terminal = False
         if perimeter is not None:
@@ -431,11 +434,14 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
             next_priority = estimated_cost
             if weighted_pdb is not None:
                 next_priority = max(next_priority, next_cost + _directional_cost(next_projection_cost, dest, costs))
+            next_unit_key = unit_key
             if unit_pdb is not None and not has_tail:
                 if best_label is not None and (next_priority, estimated_steps) >= best_label:
                     continue
+                _, groups, shifts = unit_pdb
+                next_unit_key ^= (blank ^ dest) << (24 * int(groups[tile]) + int(shifts[tile]))
                 next_priority = max(next_priority, _walking_pdb_cost(
-                    successor, estimated_steps - next_depth, estimated_cost, cheapest_pair, unit_pdb,
+                    next_unit_key, estimated_steps - next_depth, estimated_cost, cheapest_pair, unit_pdb,
                 ))
             if best_label is not None:
                 if (next_priority, estimated_steps) >= best_label:
@@ -473,7 +479,8 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
                 estimated_steps = next_depth + active_weight * (estimated_steps - next_depth)
                 next_priority = next_cost + active_weight * (next_priority - next_cost)
             heappush(queue, _queue_entry(next_priority, estimated_steps, -next_depth, next_cost, successor,
-                                        next_packed_blank, estimated_cost, next_key, next_projection_cost, weighted_pdb))
+                                        next_packed_blank, estimated_cost, next_key, next_projection_cost, weighted_pdb,
+                                        next_unit_key, unit_pdb))
 
     if phase_nodes is not None and saved_cost >= 0:
         return SOLVED, moves, expanded, saved_cost

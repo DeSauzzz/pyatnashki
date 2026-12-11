@@ -77,6 +77,38 @@ class PuzzleWorkflowTests(TestCase):
         self.assertEqual(problem.order, [(11, 2), (12, 0), (18, 0)])
         self.assertEqual(check_order(problem).final, list(range(1, 24)) + [0])
 
+    def test_three_word_search_keeps_order_and_limit_of_python_search(self):
+        from pyatnashki.search_numba import _search_jit
+
+        problem = parse_text(
+            "DATA\nSIZE 5 5\n1 2 3 4 =\n6 7 8 9 5\n11 12 18 13 10\n"
+            "16 17 24 15 14\n21 22 23 20 19\n/\nCOST\n1 1 3 3 /\n"
+        )
+        limits = (5, 5000)
+        with patch("pyatnashki.search.cost_bound", return_value=1 << 64):
+            expected = [solve_optimal(problem, limit) for limit in limits]
+        self.assertEqual([result[0] for result in expected], [NODE_LIMIT, SOLVED])
+
+        with patch("pyatnashki.search_numba._search_jit", wraps=_search_jit) as compile_search:
+            actual = [solve_optimal(problem, limit) for limit in limits]
+        self.assertEqual(compile_search.call_count, len(limits))
+        self.assertEqual(actual, expected)
+
+    def test_incumbent_from_result_directory_is_checked_and_used_for_proof(self):
+        field = "DATA\nSIZE 4 4\n1 2 3 4\n5 = 7 8\n9 6 10 12\n13 14 11 15\n/\nCOST\n2 1 4 1 /\n"
+        order = "ORDER\n6 U\n10 L\n11 U\n15 L\n/\n"
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "field.txt"
+            source.write_text(field, encoding="utf-8")
+            previous = Path(directory) / "field_result.txt"
+            previous.write_text(field + order, encoding="utf-8")
+            baseline = process_file(source, 1, portfolio=True)
+            self.assertEqual(baseline.result, "превышен лимит узлов")
+            reused = process_file(source, 1, portfolio=True, incumbent=directory)
+            self.assertEqual((reused.result, reused.F, reused.moves), ("решено", 1488, 4))
+            previous.write_text(field.replace("2 1 4 1", "3 1 4 1") + order, encoding="utf-8")
+            self.assertEqual(process_file(source, 1, portfolio=True, incumbent=directory).text, baseline.text)
+
     def test_large_cost_on_small_board_preserves_exact_arithmetic(self):
         problem = parse_text(
             "DATA\nSIZE 2 3\n1 2 3\n= 4 5\n/\nCOST\n0 0 100000000000000000000 0 /\n"

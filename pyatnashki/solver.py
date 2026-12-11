@@ -47,7 +47,7 @@ def solve_optimal(prob: Problem, max_nodes: int, *, ida_workers=1, pdb=DEFAULT_P
 
 
 def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perimeter=False, weighted_pdb=False,
-                      portfolio=False, refine_segments=False, parberry=False):
+                      portfolio=False, refine_segments=False, parberry=False, incumbent=None):
     """К результату поиска добавляет нижнюю границу стоимости при остановке."""
     costs = tuple(prob.cost)
     if (prob.N != 4 or prob.M != 4 or costs[0] + costs[1] == costs[2] + costs[3]
@@ -62,9 +62,19 @@ def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perime
 
     from .search_numba import search_bounded_passes
 
+    incumbent_rank = None
+    if incumbent is not None:
+        from .validator import validate_order
+
+        score = validate_order(prob, incumbent)
+        if not score.code and score.P == prob.tiles:
+            incumbent_rank = (score.cost, len(incumbent))
+        else:
+            incumbent = None
     perimeter = perimeter or portfolio
     passes = search_bounded_passes(prob.board, costs, max_nodes, use_perimeter=perimeter,
-                                  use_weighted_pdb=weighted_pdb or portfolio)
+                                  use_weighted_pdb=weighted_pdb or portfolio, incumbent=incumbent,
+                                  incumbent_rank=incumbent_rank)
     result = next(passes)
     if result[0] != NODE_LIMIT:
         return result
@@ -91,6 +101,8 @@ def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perime
         if candidate:
             alternative = _optimize_limited_path(prob, costs, (code, candidate, expanded + extra, lower_cost))
             result = _best_valid_result(prob, result, alternative)
+    if incumbent is not None and result[0] == NODE_LIMIT:
+        result = _best_valid_result(prob, result, (NODE_LIMIT, incumbent, result[2], lower_cost))
     return result
 
 
