@@ -6,7 +6,7 @@ from numba import njit
 
 from . import pdb78
 from .config import DEFAULT_PDB
-from .pdb_cache import cache_path, read_table, write_table
+from .pdb_cache import PDBCacheError, cache_path, read_table, write_table
 from .search import NODE_LIMIT, NOT_FOUND, SOLVED
 from .search_numba import search_compiled
 
@@ -105,16 +105,39 @@ def _build_tables(neighbors):
 
 
 @lru_cache(maxsize=1)
-def _prepare():
-    neighbors = _neighbors()
-    path = cache_path()
+def _load_663(path):
     entries = read_table(path, sum(TABLE_SIZES))
     if entries is None:
-        entries = _build_tables(neighbors)
-        write_table(path, entries)
+        raise PDBCacheError(path)
+    return _prepare_663(entries, _neighbors())
+
+
+def _prepare_663(entries, neighbors):
     tables = tuple(np.split(entries, np.cumsum(TABLE_SIZES)[:-1]))
     groups, shifts = _pattern_mapping(PATTERNS)
     return tables, neighbors, groups, shifts
+
+
+@lru_cache(maxsize=1)
+def _prepare():
+    path = cache_path()
+    try:
+        return _load_663(path)
+    except PDBCacheError:
+        neighbors = _neighbors()
+        entries = _build_tables(neighbors)
+        write_table(path, entries)
+        return _prepare_663(entries, neighbors)
+
+
+def cached_unit_pdb():
+    """Возвращает готовую PDB 6–6–3 без запуска её построения."""
+    try:
+        prepared = _prepare() if _prepare.cache_info().currsize else _load_663(cache_path())
+    except PDBCacheError:
+        return None
+    tables, _, groups, shifts = prepared
+    return tables, groups[0], shifts[0]
 
 
 def _pattern_mapping(patterns):

@@ -218,6 +218,21 @@ class PuzzleWorkflowTests(TestCase):
         self.assertGreater(result.F, limited.F)
         self.assertEqual(check_order(parse_text(result.text)).code, 0)
 
+    def test_combined_walking_and_pdb_improves_weighted_solution_at_same_limit(self):
+        from pyatnashki.ida_pdb import _prepare
+
+        text = ("DATA\nSIZE 4 4\n3 9 10 11\n4 8 13 5\n14 = 7 15\n12 2 6 1\n/\n"
+                "COST\n0 10 0 15 /\n")
+        options = dict(max_nodes=500_000, perimeter=True, weighted_pdb=True)
+        with patch("pyatnashki.ida_pdb.cached_unit_pdb", return_value=None):
+            baseline = self.process(text, **options)
+        _prepare()
+        result = self.process(text, **options)
+        self.assertEqual(baseline.result, "найдено при лимите поиска")
+        self.assertEqual((result.result, result.F, result.moves), ("решено", 1150, 59))
+        self.assertGreater(result.F, baseline.F)
+        self.assertEqual(check_order(parse_text(result.text)).code, 0)
+
     def test_easy_weighted_field_proves_optimum_before_building_tables(self):
         text = ("DATA\nSIZE 4 4\n1 2 4 8\n10 = 6 3\n5 9 7 12\n13 14 11 15\n/\n"
                 "COST\n1 1 3 3 /\n")
@@ -377,6 +392,19 @@ class PuzzleWorkflowTests(TestCase):
         self.assertEqual(checked.code, 0)
         self.assertEqual(checked.final, list(range(1, 16)) + [0])
         self.assertEqual(get_num_threads(), threads_before)
+
+    def test_parallel_ida_resumes_subtrees_with_remaining_budget(self):
+        from numba import config
+        from pyatnashki.ida_parallel import search_parallel
+
+        if config.NUMBA_NUM_THREADS < 4:
+            self.skipTest("Для проверки нужны четыре потока Numba")
+        problem = parse_text("DATA\nSIZE 4 4\n14 5 1 3\n9 7 8 =\n6 10 4 13\n2 11 15 12\n/\n")
+        budget = 20_618
+        code, problem.order, expanded = search_parallel(problem.board, problem.board.index(0), budget, 4)
+        self.assertEqual((code, len(problem.order)), (SOLVED, 44))
+        self.assertLessEqual(expanded, budget)
+        self.assertEqual(check_order(problem).final, list(range(1, 16)) + [0])
 
     def test_pdb_disk_cache_detects_truncation_and_corruption(self):
         import numpy as np

@@ -12,7 +12,7 @@ from .perimeter import build_perimeter, perimeter_size
 from .search import (DIRECTIONS, NODE_LIMIT, NOT_FOUND, SEED_WEIGHTS, SOLVED, _append_tail, _count,
                      _directional_cost, _estimate_line, _line_detours, _lookup, _new_best, _pdb_slide,
                      _pdb_start_cost, _queue_entry, _queue_metadata, _reconstruct, _reserve, _reweight_queue,
-                     _save, _search, _slide, _tail_label, _tile_at, _walking_extra)
+                     _save, _search, _slide, _tail_label, _tile_at, _walking_extra, _walking_pdb_cost)
 from .walking import walking_ids, walking_table
 
 # В каждом 64-битном слове помещается 12 пятибитных номеров фишек.
@@ -76,6 +76,7 @@ register_jitable(_line_detours)
 register_jitable(_reconstruct)
 register_jitable(_reweight_queue)
 register_jitable(inline="always")(_walking_extra)
+register_jitable(_walking_pdb_cost)
 register_jitable(inline="always")(_directional_cost)
 
 
@@ -333,12 +334,27 @@ def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimete
                 seed, cutoff = candidate, key
 
     weighted_args = ()
+    unit_pdb = None
     if use_weighted_pdb:
         from .weighted_pdb import prepare_weighted_pdb
 
         weighted_args = prepare_weighted_pdb(board, costs)
+        if min(costs[0] + costs[1], costs[2] + costs[3]) > 0:
+            from .ida_pdb import cached_unit_pdb
+
+            unit_pdb = cached_unit_pdb()
     prepared_expanded = probe_expanded + seed_expanded
-    result = _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, seed, cutoff, prepared_expanded)
+    if unit_pdb is not None:
+        exact = _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, seed, cutoff,
+                              prepared_expanded, unit_pdb=unit_pdb)
+        if exact[0] == SOLVED:
+            yield exact
+            return
+        # Более сильная оценка меняет порядок обхода. Без доказательства
+        # сохраняем результат прежнего поиска с его полным лимитом.
+        prepared_expanded = exact[2]
+    result = _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, seed, cutoff,
+                           prepared_expanded)
     yield result
     if (result[0] == NODE_LIMIT and weighted_args and perimeter is not None and seed_expanded
             and min(costs[0] + costs[1], costs[2] + costs[3]) > 0):
@@ -348,7 +364,7 @@ def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimete
 
 
 def _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, seed, cutoff, seed_expanded,
-                  *, phase_nodes=None):
+                  *, unit_pdb=None, phase_nodes=None):
     memory = None
     if compact and 0 < max_nodes <= np.iinfo(np.int32).max:
         memory = allocate_storage(min(max_nodes, 32_768))
@@ -358,7 +374,7 @@ def _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, se
         if cutoff is None:
             search_cutoff = (maxsize, maxsize)
     code, moves, expanded, lower_cost = _search_jit(*args, max_nodes, *tables, None, search_cutoff, True, memory,
-                                                   perimeter, *weighted_args)
+                                                   perimeter, *weighted_args, unit_pdb=unit_pdb)
     if cutoff is not None:
         if code == NOT_FOUND:
             return SOLVED, seed, expanded + seed_expanded, cutoff[0]
