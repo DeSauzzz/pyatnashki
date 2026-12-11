@@ -1,4 +1,5 @@
 """Сохранение результатов и распределение лимита по входным файлам."""
+from contextlib import closing
 from dataclasses import dataclass
 from heapq import heappop, heappush
 from pathlib import Path
@@ -38,7 +39,19 @@ def _priority(job, previous_time):
     return (1 if gap else 2), -gap / duration
 
 
-def run_batch(files, outdir, max_nodes, options, deadline=None):
+def _serial_attempts(take, options, save):
+    while (task := take()) is not None:
+        _, job, limit, incumbent, _ = task
+
+        def progress(result):
+            save(task, result)
+
+        # Для последовательного режима контрольные точки сохраняются сразу.
+        result = process_file(job.path, limit, **dict(options, incumbent=incumbent), progress=progress)
+        yield task, result, True
+
+
+def run_batch(files, outdir, max_nodes, options, deadline=None, *, workers=1, native=False):
     """При общем дедлайне сначала даёт короткую попытку каждому файлу."""
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -55,55 +68,69 @@ def run_batch(files, outdir, max_nodes, options, deadline=None):
         results = [job.result for job in jobs if job.result is not None]
         write_summary(outdir / "summary.txt", results, last_summary - started)
 
-    def attempt(job, limit):
-        start = monotonic()
+    pending = []
+    first_index = in_flight = 0
+    first_limit = min(max_nodes, _FIRST_PASS_NODES) if deadline is not None else max_nodes
+
+    def take():
+        nonlocal first_index, in_flight
+        if not remaining():
+            return None
+        if first_index < len(jobs):
+            index, limit = first_index, first_limit
+            first_index += 1
+        elif pending:
+            _, previous, index = heappop(pending)
+            limit = min(max_nodes, 4 * previous)
+        else:
+            return None
+        job = jobs[index]
         incumbent = options["incumbent"]
         if job.result is not None and job.result.mode == "решение" and isinstance(job.result.F, int):
             incumbent = job.output
+        in_flight += 1
+        return index, job, limit, incumbent, monotonic()
 
-        def save(result):
-            if job.result is not None and _rank(result) < _rank(job.result):
-                return
-            if job.result is not None and _rank(result) == _rank(job.result) and result.result == _LIVE:
-                return
-            result.time = f"{job.spent + (monotonic() - start):.3f}"
-            write_text(job.output, result.text)
-            job.result = result
-            if deadline is not None and monotonic() - last_summary >= 0.5:
-                summarize()
-
-        result = process_file(job.path, limit, **dict(options, incumbent=incumbent), progress=save)
-        save(result)
-        duration = monotonic() - start
-        job.spent += duration
-        job.result.time = f"{job.spent:.3f}"
-        result = job.result
-        print(f"{result.test}: {result.result}" + (f" ({result.detail})" if result.detail else ""))
-        return duration
+    def save(task, result):
+        _, job, _, _, start = task
+        if job.result is not None and _rank(result) < _rank(job.result):
+            return
+        if job.result is not None and _rank(result) == _rank(job.result) and result.result == _LIVE:
+            return
+        result.time = f"{job.spent + (monotonic() - start):.3f}"
+        write_text(job.output, result.text)
+        job.result = result
+        if deadline is not None and monotonic() - last_summary >= 0.5:
+            summarize()
 
     if deadline is not None:
         summarize()
+    if workers > 1:
+        from .batch_workers import attempts
 
-    pending = []
-
-    def enqueue(index, limit, duration):
-        job = jobs[index]
-        if limit < max_nodes and job.result.result in _LIMITED:
-            heappush(pending, (_priority(job, duration), limit, index))
+        count = min(workers, len(jobs))
+        if len({job.output for job in jobs}) != len(jobs):
+            count = 1
+        source = attempts(take, count, options, native, deadline)
+    else:
+        source = _serial_attempts(take, options, save)
 
     try:
-        limit = min(max_nodes, _FIRST_PASS_NODES) if deadline is not None else max_nodes
-        for index, job in enumerate(jobs):
-            if not remaining():
-                return False
-            duration = attempt(job, limit)
-            enqueue(index, limit, duration)
-        while pending and remaining():
-            _, limit, index = heappop(pending)
-            limit = min(max_nodes, 4 * limit)
-            duration = attempt(jobs[index], limit)
-            enqueue(index, limit, duration)
+        with closing(source) as events:
+            for task, result, done in events:
+                save(task, result)
+                if not done:
+                    continue
+                index, job, limit, _, start = task
+                in_flight -= 1
+                duration = monotonic() - start
+                job.spent += duration
+                job.result.time = f"{job.spent:.3f}"
+                result = job.result
+                if limit < max_nodes and result.result in _LIMITED:
+                    heappush(pending, (_priority(job, duration), limit, index))
+                print(f"{result.test}: {result.result}" + (f" ({result.detail})" if result.detail else ""))
     finally:
         summarize()
     print(f"\nИтоговый файл: {outdir / 'summary.txt'}")
-    return not pending
+    return first_index == len(jobs) and not pending and not in_flight

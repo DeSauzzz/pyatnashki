@@ -50,6 +50,8 @@ def main(argv=None, *, deadline=None):
                     help="переиспользовать точные обратные таблицы для больших серий полей 3 × 3")
     ap.add_argument("--native", action="store_true",
                     help="использовать C++ для взвешенного A* и последовательного IDA* 6–6–3 на поле 4 × 4")
+    ap.add_argument("--file-workers", type=int, default=1,
+                    help="число процессов для решения разных входных файлов")
     ap.add_argument("--ida-workers", type=int, default=1,
                     help="число потоков IDA* для сложных полей 4 × 4 (по умолчанию 1)")
     ap.add_argument("--pdb", choices=PDB_CHOICES, default=DEFAULT_PDB,
@@ -64,6 +66,8 @@ def main(argv=None, *, deadline=None):
         ap.error(f"не найден файл или каталог прежних результатов: {args.incumbent}")
     if args.incumbent is not None and os.path.isdir(args.input) and not args.incumbent.is_dir():
         ap.error("при обработке каталога --incumbent должен указывать на каталог")
+    if args.file_workers < 1:
+        ap.error("--file-workers должен быть положительным числом")
     if args.ida_workers < 1:
         ap.error("--ida-workers должен быть положительным числом")
     if args.ida_workers > 1:
@@ -72,7 +76,7 @@ def main(argv=None, *, deadline=None):
         if args.ida_workers > config.NUMBA_NUM_THREADS:
             ap.error(f"--ida-workers не может превышать {config.NUMBA_NUM_THREADS}")
 
-    if args.time_limit is not None and deadline is None:
+    if args.time_limit is not None and deadline is None and args.file_workers == 1:
         from .deadline import run_timed
 
         status = run_timed(argv, started + args.time_limit)
@@ -81,8 +85,10 @@ def main(argv=None, *, deadline=None):
         if status:
             ap.exit(status if status > 0 else 128 - status)
         return
+    if args.time_limit is not None and deadline is None:
+        deadline = started + args.time_limit
     try:
-        with native_backend(args.native):
+        with native_backend(args.native and args.file_workers == 1):
             _run(args, deadline)
     except (PDBCacheError, NativeSearchError) as error:
         ap.exit(2, f"{ap.prog}: {error}\n")
@@ -94,5 +100,8 @@ def _run(args, deadline):
                    perimeter=args.perimeter, weighted_pdb=args.weighted_pdb, portfolio=args.portfolio,
                    refine_segments=args.refine_segments, parberry=args.parberry, incumbent=args.incumbent,
                    batch_3x3=args.batch_3x3, weighted_ida=args.weighted_ida)
-    if not run_batch(files, args.outdir or default_out, args.max_nodes, options, deadline):
+    if not run_batch(files, args.outdir or default_out, args.max_nodes, options, deadline,
+                     workers=args.file_workers, native=args.native):
+        if args.file_workers > 1 and deadline is not None:
+            print("Достигнут общий лимит времени. Записанные результаты сохранены.", file=sys.stderr)
         raise SystemExit(124)
