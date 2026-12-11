@@ -65,7 +65,7 @@ def _forest_contour(roots, best, costs, walking, neighbors, perimeter, weighted,
     return NOT_FOUND, path, total, next_bound
 
 
-def continue_frontier(frontier, max_nodes, moves, lower_cost):
+def continue_frontier(frontier, max_nodes, moves, lower_cost, progress=None):
     roots, best, costs, walking, perimeter, weighted, unit, reflected = frontier
     a, b = costs[0] + costs[1], costs[2] + costs[3]
     divisor = gcd(a, b)
@@ -87,6 +87,8 @@ def continue_frontier(frontier, max_nodes, moves, lower_cost):
             return code, moves, total, limit
         if code == SOLVED:
             moves, cost = path, value
+            if progress is not None:
+                progress(moves, total, cost)
             break
         limit = value
     if not moves:

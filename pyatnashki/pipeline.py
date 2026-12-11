@@ -33,7 +33,7 @@ def _check_mode(prob, res):
 
 
 def _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, perimeter, weighted_pdb, portfolio,
-                refine_segments, parberry, incumbent, batch_3x3, weighted_ida):
+                refine_segments, parberry, incumbent, batch_3x3, weighted_ida, progress):
     lower_cost = None
     if batch_3x3 and prob.N == prob.M == 3:
         code, moves, expanded = solve_optimal(prob, max_nodes, ida_workers=ida_workers, pdb=pdb, batch_3x3=True)
@@ -42,9 +42,13 @@ def _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, perimeter, 
         code, moves, expanded, lower_cost = solve_best_effort(
             prob, max_nodes, ida_workers=ida_workers, pdb=pdb, perimeter=perimeter, weighted_pdb=weighted_pdb,
             portfolio=portfolio, refine_segments=refine_segments, parberry=parberry, incumbent=incumbent,
-            weighted_ida=weighted_ida)
+            weighted_ida=weighted_ida, progress=progress)
     else:
         code, moves, expanded = solve_optimal(prob, max_nodes, ida_workers=ida_workers, pdb=pdb)
+    _record_search_result(prob, res, max_nodes, code, moves, expanded, lower_cost)
+
+
+def _record_search_result(prob, res, max_nodes, code, moves, expanded, lower_cost, *, partial=False):
     if code == NOT_FOUND:
         res.result, res.text = "нет решения", output.no_solution()
     elif code == NODE_LIMIT and not moves:
@@ -59,16 +63,19 @@ def _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, perimeter, 
             res.text = f"Ошибка проверки сгенерированного решения: {res.detail}\n"
             return
         res.result, res.moves, res.cost, res.P, res.F = "решено", len(moves), st.cost, st.P, st.F
+        res.upper_f = res.F
         res.detail = f"раскрыто узлов {expanded}"
         res.text = output.solution(prob, moves, st)
         if code == NODE_LIMIT:
-            upper_f = TILE_SCORE * st.P - lower_cost
-            gap = upper_f - st.F
+            res.upper_f = TILE_SCORE * st.P - lower_cost
+            gap = res.upper_f - st.F
             proof = ("максимум F доказан, минимальное число ходов ещё не подтверждено" if gap == 0 else
-                     f"верхняя оценка F = {upper_f}, разрыв до максимума не более {gap}")
-            res.result = "найдено при лимите поиска"
-            res.detail = f"лимит {max_nodes}, {proof}"
-            res.text += f"-- При лимите поиска {max_nodes} {proof}.\n"
+                     f"верхняя оценка F = {res.upper_f}, разрыв до максимума не более {gap}")
+            res.result = "найдено во время поиска" if partial else "найдено при лимите поиска"
+            context = "сохранено во время поиска" if partial else f"лимит {max_nodes}"
+            res.detail = f"{context}, {proof}"
+            prefix = "Сохранено во время поиска" if partial else f"При лимите поиска {max_nodes}"
+            res.text += f"-- {prefix} {proof}.\n"
 
 
 def _saved_order(path, source, problem):
@@ -89,7 +96,7 @@ def _saved_order(path, source, problem):
 
 def process_file(path, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, best_effort=False, perimeter=False,
                  weighted_pdb=False, portfolio=False, refine_segments=False, parberry=False, incumbent=None,
-                 batch_3x3=False, weighted_ida=False):
+                 batch_3x3=False, weighted_ida=False, progress=None):
     """Возвращает TestResult; текст файла результата - в поле text."""
     t0 = time.perf_counter()
     res = TestResult(test=os.path.basename(path))
@@ -103,7 +110,15 @@ def process_file(path, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, best_effort
             _check_mode(prob, res)
         else:
             previous = _saved_order(incumbent, path, prob) if incumbent is not None else None
+
+            def checkpoint(moves, expanded, lower_cost):
+                snapshot = TestResult(test=res.test, mode=res.mode, time=f"{time.perf_counter() - t0:.3f}")
+                _record_search_result(prob, snapshot, max_nodes, NODE_LIMIT, moves, expanded, lower_cost, partial=True)
+                if isinstance(snapshot.F, int):
+                    progress(snapshot)
+
             _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, perimeter, weighted_pdb,
-                        portfolio, refine_segments, parberry, previous, batch_3x3, weighted_ida)
+                        portfolio, refine_segments, parberry, previous, batch_3x3, weighted_ida,
+                        checkpoint if progress is not None else None)
     res.time = f"{time.perf_counter() - t0:.3f}"
     return res

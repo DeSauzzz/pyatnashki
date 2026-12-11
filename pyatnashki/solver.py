@@ -56,7 +56,8 @@ def solve_optimal(prob: Problem, max_nodes: int, *, ida_workers=1, pdb=DEFAULT_P
 
 
 def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perimeter=False, weighted_pdb=False,
-                      portfolio=False, refine_segments=False, parberry=False, incumbent=None, weighted_ida=False):
+                      portfolio=False, refine_segments=False, parberry=False, incumbent=None, weighted_ida=False,
+                      progress=None):
     """К результату поиска добавляет нижнюю границу стоимости при остановке."""
     costs = tuple(prob.cost)
     if (prob.N != 4 or prob.M != 4 or costs[0] + costs[1] == costs[2] + costs[3]
@@ -78,6 +79,8 @@ def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perime
         score = validate_order(prob, incumbent)
         if not score.code and score.P == prob.tiles:
             incumbent_rank = (score.cost, len(incumbent))
+            if progress is not None:
+                progress(incumbent, 0, 0)
         else:
             incumbent = None
     portfolio = portfolio or weighted_ida
@@ -85,10 +88,13 @@ def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perime
     continuation = [] if weighted_ida and max_nodes <= 500_000 else None
     passes = search_bounded_passes(prob.board, costs, max_nodes, use_perimeter=perimeter,
                                   use_weighted_pdb=weighted_pdb or portfolio, incumbent=incumbent,
-                                  incumbent_rank=incumbent_rank, reflect=portfolio, continuation=continuation)
+                                  incumbent_rank=incumbent_rank, reflect=portfolio, continuation=continuation,
+                                  progress=progress)
     result = next(passes)
     if result[0] != NODE_LIMIT:
         return result
+    if progress is not None and result[1]:
+        progress(*result[1:])
     free_axis = min(costs[0] + costs[1], costs[2] + costs[3]) == 0
     if free_axis:
         result = _try_free_axis(prob, costs, max_nodes, perimeter, result)
@@ -99,6 +105,8 @@ def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perime
             alternative = _optimize_limited_path(prob, costs, alternative)
             result = _best_valid_result(prob, result, alternative)
     code, moves, expanded, lower_cost = result
+    if progress is not None and code == NODE_LIMIT and moves:
+        progress(moves, expanded, lower_cost)
     if refine_segments:
         if code == NODE_LIMIT and moves and sum(costs[d] for _, d in moves) > lower_cost:
             from .order_segments import refine_order_segments
@@ -131,11 +139,13 @@ def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perime
             result = _best_valid_result(prob, result, (SOLVED, candidate, expanded + visited, lower_cost))
     code, moves, expanded, lower_cost = result
     if weighted_ida and not free_axis and code == NODE_LIMIT:
-        result = _continue_weighted_ida(prob, costs, max_nodes, result, continuation)
+        if progress is not None and moves:
+            progress(moves, expanded, lower_cost)
+        result = _continue_weighted_ida(prob, costs, max_nodes, result, continuation, progress)
     return result
 
 
-def _continue_weighted_ida(prob, costs, max_nodes, result, continuation):
+def _continue_weighted_ida(prob, costs, max_nodes, result, continuation, progress):
     from .weighted_ida import search_weighted_ida
 
     _, moves, _, lower_cost = result
@@ -143,13 +153,18 @@ def _continue_weighted_ida(prob, costs, max_nodes, result, continuation):
     if handed_off:
         from .ida_frontier import continue_frontier
 
-        trial = continue_frontier(continuation.pop(), max_nodes, moves, lower_cost)
+        saved, first_path, first_bound, trial = continuation.pop()
         result = _apply_search_result(prob, result, trial)
-        if result[0] == SOLVED:
-            return result
+        if first_path != moves or first_bound != lower_cost:
+            trial = continue_frontier(saved, max_nodes, moves, lower_cost, progress)
+            result = _apply_search_result(prob, result, trial)
+            if result[0] == SOLVED:
+                return result
+        del saved
 
     # Сохраняем прежний маршрут и порядок обхода при исчерпании бюджета передачи.
-    trial = search_weighted_ida(prob.board, costs, max_nodes, moves, lower_cost, use_proofs=not handed_off)
+    trial = search_weighted_ida(prob.board, costs, max_nodes, moves, lower_cost, use_proofs=not handed_off,
+                                progress=progress)
     return _apply_search_result(prob, result, trial)
 
 
