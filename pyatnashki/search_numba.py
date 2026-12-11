@@ -13,7 +13,8 @@ from .perimeter import build_perimeter, perimeter_size
 from .search import (DIRECTIONS, NODE_LIMIT, NOT_FOUND, SEED_WEIGHTS, SOLVED, _append_tail, _count,
                      _directional_cost, _estimate_line, _line_detours, _lookup, _new_best, _pdb_slide,
                      _pdb_start_cost, _queue_entry, _queue_metadata, _reconstruct, _reserve, _reweight_queue,
-                     _save, _search, _slide, _tail_label, _tile_at, _unit_pdb_key, _walking_extra, _walking_pdb_cost)
+                     _save, _search, _slide, _tail_label, _tile_at, _unit_pdb_distance, _unit_pdb_key,
+                     _walking_extra, _walking_pdb_cost)
 from .walking import walking_ids, walking_table
 
 # В каждом 64-битном слове помещается 12 пятибитных номеров фишек.
@@ -97,6 +98,7 @@ register_jitable(_reconstruct)
 register_jitable(_reweight_queue)
 register_jitable(inline="always")(_walking_extra)
 register_jitable(_unit_pdb_key)
+register_jitable(inline="always")(_unit_pdb_distance)
 register_jitable(inline="always")(_walking_pdb_cost)
 register_jitable(inline="always")(_directional_cost)
 

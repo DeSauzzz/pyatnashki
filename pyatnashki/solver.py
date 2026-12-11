@@ -78,7 +78,8 @@ def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perime
     result = next(passes)
     if result[0] != NODE_LIMIT:
         return result
-    if min(costs[0] + costs[1], costs[2] + costs[3]) == 0:
+    free_axis = min(costs[0] + costs[1], costs[2] + costs[3]) == 0
+    if free_axis:
         result = _try_free_axis(prob, costs, max_nodes, perimeter, result)
     result = _optimize_limited_path(prob, costs, result)
     if portfolio:
@@ -103,6 +104,15 @@ def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perime
             result = _best_valid_result(prob, result, alternative)
     if incumbent is not None and result[0] == NODE_LIMIT:
         result = _best_valid_result(prob, result, (NODE_LIMIT, incumbent, result[2], lower_cost))
+    code, moves, expanded, lower_cost = result
+    if (portfolio and free_axis and code == NODE_LIMIT and moves
+            and sum(costs[d] for _, d in moves) == lower_cost):
+        from .free_axis import prove_free_axis_steps
+
+        proof, candidate, visited = prove_free_axis_steps(prob.board, costs, moves, max_nodes)
+        result = code, moves, expanded + visited, lower_cost
+        if proof == SOLVED:
+            result = _best_valid_result(prob, result, (SOLVED, candidate, expanded + visited, lower_cost))
     return result
 
 

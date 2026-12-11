@@ -416,6 +416,23 @@ class PuzzleWorkflowTests(TestCase):
         exact = self.process(text, max_nodes=2_000_000, best_effort=True)
         self.assertEqual((exact.result, exact.moves, exact.F), ("решено", 59, limited.F))
 
+    def test_portfolio_minimizes_moves_at_proven_free_axis_cost(self):
+        cases = (
+            ("5 11 15 12\n13 6 7 10\n1 8 9 4\n14 = 3 2", "5 5 0 0", 500_000, 1360, 54),
+            ("10 1 13 4\n11 6 8 3\n7 5 = 12\n14 15 2 9", "0 0 5 1", 140_000, 1435, 46),
+        )
+        for board, costs, limit, score, length in cases:
+            with self.subTest(costs=costs), patch("pyatnashki.free_axis.cached_unit_pdb", return_value=None):
+                text = f"DATA\nSIZE 4 4\n{board}\n/\nCOST\n{costs} /\n"
+                base = self.process(text, max_nodes=limit, weighted_pdb=True, perimeter=True)
+                self.assertIn("максимум F доказан", base.detail)
+                solved = self.process(text, max_nodes=limit, portfolio=True)
+                self.assertEqual((solved.result, solved.moves, solved.F), ("решено", length, score))
+                self.assertEqual(solved.F, base.F)
+                self.assertLess(solved.moves, base.moves)
+                checked = check_order(parse_text(solved.text))
+                self.assertEqual((checked.code, checked.P, checked.F), (0, 15, score))
+
     def test_parallel_ida_keeps_optimal_length_and_node_limit(self):
         from numba import config, get_num_threads
         from pyatnashki.ida_parallel import search_parallel
