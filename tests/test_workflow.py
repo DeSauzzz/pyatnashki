@@ -446,6 +446,20 @@ class PuzzleWorkflowTests(TestCase):
         self.assertEqual((result.result, result.F, result.moves), ("решено", 1423, 41))
         self.assertEqual(check_order(parse_text(result.text)).F, result.F)
 
+    def test_weighted_ida_improves_score_after_portfolio_limit(self):
+        from pyatnashki.ida_pdb import _prepare
+
+        _prepare()
+        text = ("DATA\nSIZE 4 4\n10 14 8 12\n2 11 1 13\n4 7 9 3\n6 15 = 5\n/\n"
+                "COST\n0 10 0 15 /\n")
+        baseline = self.process(text, max_nodes=15_000, portfolio=True)
+        result = self.process(text, max_nodes=15_000, weighted_ida=True)
+        self.assertEqual(baseline.result, "найдено при лимите поиска")
+        self.assertGreater(result.F, baseline.F)
+        self.assertEqual((result.result, result.F, result.moves), ("решено", 1165, 55))
+        checked = check_order(parse_text(result.text))
+        self.assertEqual((checked.code, checked.P, checked.F), (0, 15, 1165))
+
     def test_fixed_cost_proof_shortens_a_route_on_two_paid_axes(self):
         from pyatnashki.search_numba import prove_weighted_steps
         from pyatnashki.validator import validate_order

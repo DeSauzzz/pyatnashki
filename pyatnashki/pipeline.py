@@ -33,14 +33,16 @@ def _check_mode(prob, res):
 
 
 def _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, perimeter, weighted_pdb, portfolio,
-                refine_segments, parberry, incumbent, batch_3x3):
+                refine_segments, parberry, incumbent, batch_3x3, weighted_ida):
     lower_cost = None
     if batch_3x3 and prob.N == prob.M == 3:
         code, moves, expanded = solve_optimal(prob, max_nodes, ida_workers=ida_workers, pdb=pdb, batch_3x3=True)
-    elif best_effort or perimeter or weighted_pdb or portfolio or refine_segments or parberry or incumbent is not None:
+    elif (best_effort or perimeter or weighted_pdb or portfolio or refine_segments or parberry
+          or incumbent is not None or weighted_ida):
         code, moves, expanded, lower_cost = solve_best_effort(
             prob, max_nodes, ida_workers=ida_workers, pdb=pdb, perimeter=perimeter, weighted_pdb=weighted_pdb,
-            portfolio=portfolio, refine_segments=refine_segments, parberry=parberry, incumbent=incumbent)
+            portfolio=portfolio, refine_segments=refine_segments, parberry=parberry, incumbent=incumbent,
+            weighted_ida=weighted_ida)
     else:
         code, moves, expanded = solve_optimal(prob, max_nodes, ida_workers=ida_workers, pdb=pdb)
     if code == NOT_FOUND:
@@ -87,7 +89,7 @@ def _saved_order(path, source, problem):
 
 def process_file(path, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, best_effort=False, perimeter=False,
                  weighted_pdb=False, portfolio=False, refine_segments=False, parberry=False, incumbent=None,
-                 batch_3x3=False):
+                 batch_3x3=False, weighted_ida=False):
     """Возвращает TestResult; текст файла результата - в поле text."""
     t0 = time.perf_counter()
     res = TestResult(test=os.path.basename(path))
@@ -102,6 +104,6 @@ def process_file(path, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, best_effort
         else:
             previous = _saved_order(incumbent, path, prob) if incumbent is not None else None
             _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, perimeter, weighted_pdb,
-                        portfolio, refine_segments, parberry, previous, batch_3x3)
+                        portfolio, refine_segments, parberry, previous, batch_3x3, weighted_ida)
     res.time = f"{time.perf_counter() - t0:.3f}"
     return res
