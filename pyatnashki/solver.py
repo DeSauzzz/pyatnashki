@@ -47,7 +47,7 @@ def solve_optimal(prob: Problem, max_nodes: int, *, ida_workers=1, pdb=DEFAULT_P
 
 
 def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perimeter=False, weighted_pdb=False,
-                      portfolio=False, refine_segments=False):
+                      portfolio=False, refine_segments=False, parberry=False):
     """К результату поиска добавляет нижнюю границу стоимости при остановке."""
     costs = tuple(prob.cost)
     if (prob.N != 4 or prob.M != 4 or costs[0] + costs[1] == costs[2] + costs[3]
@@ -76,13 +76,21 @@ def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perime
         if alternative is not None:
             alternative = _optimize_limited_path(prob, costs, alternative)
             result = _best_valid_result(prob, result, alternative)
+    code, moves, expanded, lower_cost = result
     if refine_segments:
-        code, moves, expanded, lower_cost = result
         if code == NODE_LIMIT and moves and sum(costs[d] for _, d in moves) > lower_cost:
             from .order_segments import refine_order_segments
 
-            improved = refine_order_segments(prob.board, costs, moves, max_nodes)
-            return code, improved, expanded, lower_cost
+            moves = refine_order_segments(prob.board, costs, moves, max_nodes)
+            result = code, moves, expanded, lower_cost
+    if parberry and code == NODE_LIMIT:
+        from .parberry import weighted_parberry
+
+        candidate, extra = weighted_parberry(prob.board, costs)
+        result = code, moves, expanded + extra, lower_cost
+        if candidate:
+            alternative = _optimize_limited_path(prob, costs, (code, candidate, expanded + extra, lower_cost))
+            result = _best_valid_result(prob, result, alternative)
     return result
 
 
