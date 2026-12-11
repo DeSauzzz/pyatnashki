@@ -1,10 +1,26 @@
 """Итоговый файл с результатами по всем тестам."""
+import os
 import time
 from collections import Counter
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 COLUMNS = [("Тест", "test"), ("Режим", "mode"), ("Результат", "result"), ("Ходов", "moves"),
            ("Стоимость", "cost"), ("P", "P"), ("F", "F"), ("Время, с", "time"),
            ("Пояснение", "detail")]
+
+
+def write_text(path, text):
+    """Заменяет отчёт только после полной записи в том же каталоге."""
+    path = Path(path)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, prefix=".pyatnashki-", delete=False) as tmp:
+        pending = Path(tmp.name)
+        try:
+            tmp.write(text)
+            tmp.close()
+            os.replace(pending, path)
+        finally:
+            pending.unlink(missing_ok=True)
 
 
 def write_summary(path, results, total_time):
@@ -21,5 +37,4 @@ def write_summary(path, results, total_time):
         lines.append("  ".join(v.ljust(w) for v, w in zip(row, widths)))
     lines += ["", "Сводка по результатам:"]
     lines += [f"  {k}: {v}" for k, v in Counter(r.result for r in results).most_common()]
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
+    write_text(path, "\n".join(lines) + "\n")

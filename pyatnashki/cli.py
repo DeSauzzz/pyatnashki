@@ -1,14 +1,15 @@
 """Командная строка: обработка файла или папки с тестами."""
 import argparse
 import os
-import time
+import sys
+from math import isfinite
+from time import monotonic
 from pathlib import Path
 
 from .config import DEFAULT_MAX_NODES, DEFAULT_PDB, PDB_CHOICES
 from .native_search import NativeSearchError, native_backend
 from .pdb_cache import PDBCacheError
-from .pipeline import process_file
-from .report import write_summary
+from .batch import run_batch
 
 
 def collect_inputs(path):
@@ -21,11 +22,15 @@ def collect_inputs(path):
     return files, default_out
 
 
-def main(argv=None):
+def main(argv=None, *, deadline=None):
+    started = monotonic()
+    argv = sys.argv[1:] if argv is None else argv
     ap = argparse.ArgumentParser(prog="pyatnashki", description="Пятнашки N x M: точное решение")
     ap.add_argument("input", help="файл теста или папка с тестами (*.txt)")
     ap.add_argument("-o", "--outdir", help="папка результатов (по умолчанию results рядом с входом)")
     ap.add_argument("--max-nodes", type=int, default=DEFAULT_MAX_NODES)
+    ap.add_argument("--time-limit", type=float,
+                    help="общий лимит времени в секундах для обработки файла или каталога")
     ap.add_argument("--best-effort", action="store_true",
                     help="сохранить допустимое решение при лимите поиска на 4 × 4 с разными тарифами по осям")
     ap.add_argument("--perimeter", action="store_true",
@@ -50,6 +55,11 @@ def main(argv=None):
     ap.add_argument("--pdb", choices=PDB_CHOICES, default=DEFAULT_PDB,
                     help="разбиение фишек для IDA* (по умолчанию 6-6-3)")
     args = ap.parse_args(argv)
+    if args.time_limit is not None:
+        if not isfinite(args.time_limit) or args.time_limit <= 0:
+            ap.error("--time-limit должен быть положительным числом секунд")
+        if args.max_nodes < 1:
+            ap.error("для --time-limit нужен положительный --max-nodes")
     if args.incumbent is not None and not args.incumbent.exists():
         ap.error(f"не найден файл или каталог прежних результатов: {args.incumbent}")
     if args.incumbent is not None and os.path.isdir(args.input) and not args.incumbent.is_dir():
@@ -62,30 +72,27 @@ def main(argv=None):
         if args.ida_workers > config.NUMBA_NUM_THREADS:
             ap.error(f"--ida-workers не может превышать {config.NUMBA_NUM_THREADS}")
 
+    if args.time_limit is not None and deadline is None:
+        from .deadline import run_timed
+
+        status = run_timed(argv, started + args.time_limit)
+        if status == 124:
+            ap.exit(status, "Достигнут общий лимит времени. Записанные результаты сохранены.\n")
+        if status:
+            ap.exit(status if status > 0 else 128 - status)
+        return
     try:
         with native_backend(args.native):
-            _run(args)
+            _run(args, deadline)
     except (PDBCacheError, NativeSearchError) as error:
         ap.exit(2, f"{ap.prog}: {error}\n")
 
 
-def _run(args):
+def _run(args, deadline):
     files, default_out = collect_inputs(args.input)
-    outdir = args.outdir or default_out
-    os.makedirs(outdir, exist_ok=True)
-
-    results, t_all = [], time.perf_counter()
-    for path in files:
-        res = process_file(path, args.max_nodes, ida_workers=args.ida_workers, pdb=args.pdb,
-                           best_effort=args.best_effort, perimeter=args.perimeter,
-                           weighted_pdb=args.weighted_pdb, portfolio=args.portfolio,
-                           refine_segments=args.refine_segments, parberry=args.parberry, incumbent=args.incumbent,
-                           batch_3x3=args.batch_3x3, weighted_ida=args.weighted_ida)
-        name = os.path.splitext(os.path.basename(path))[0] + "_result.txt"
-        with open(os.path.join(outdir, name), "w", encoding="utf-8") as f:
-            f.write(res.text)
-        results.append(res)
-        print(f"{res.test}: {res.result}" + (f" ({res.detail})" if res.detail else ""))
-    summary = os.path.join(outdir, "summary.txt")
-    write_summary(summary, results, time.perf_counter() - t_all)
-    print(f"\nИтоговый файл: {summary}")
+    options = dict(ida_workers=args.ida_workers, pdb=args.pdb, best_effort=args.best_effort,
+                   perimeter=args.perimeter, weighted_pdb=args.weighted_pdb, portfolio=args.portfolio,
+                   refine_segments=args.refine_segments, parberry=args.parberry, incumbent=args.incumbent,
+                   batch_3x3=args.batch_3x3, weighted_ida=args.weighted_ida)
+    if not run_batch(files, args.outdir or default_out, args.max_nodes, options, deadline):
+        raise SystemExit(124)

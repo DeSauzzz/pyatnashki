@@ -200,7 +200,7 @@ def _merge_bound(bounds, depth, value):
         bounds[depth - 1] = min(bounds[depth - 1], value)
 
 
-def search_weighted_ida(board, costs, max_nodes, moves, lower_cost, *, use_proofs=True):
+def search_weighted_ida(board, costs, max_nodes, moves, lower_cost, *, use_proofs=True, progress=None):
     """Уточняет решение после A* в пределах бюджета раскрытий и памяти."""
     reverse_limit = perimeter_size(max_nodes)
     if not reverse_limit:
@@ -232,17 +232,20 @@ def search_weighted_ida(board, costs, max_nodes, moves, lower_cost, *, use_proof
     budget = min(_EXPANSION_LIMIT, 4 * max_nodes)
     seed_cost = sum(costs[direction] for _, direction in moves) if moves else maxsize
     if not use_proofs or lower_cost >= seed_cost:
-        return _search_limits(start, blank, ids, costs, tables, pairs, budget, moves, seed_cost, lower_cost)
+        return _search_limits(start, blank, ids, costs, tables, pairs, budget, moves, seed_cost, lower_cost,
+                              progress=progress)
 
     slots = max(16, capacity // 2)
     proofs = (np.empty(slots, dtype=np.uint64), np.empty(slots, dtype=np.int8), np.zeros(slots, dtype=np.int64))
-    trial = _search_limits(start, blank, ids, costs, tables, pairs, budget, moves, seed_cost, lower_cost, proofs)
+    trial = _search_limits(start, blank, ids, costs, tables, pairs, budget, moves, seed_cost, lower_cost, proofs,
+                           progress)
     if trial[0] == SOLVED:
         return trial
 
     # При исчерпании лимита пробуем прежний порядок обхода с его полным бюджетом.
     stamps.fill(0)
-    baseline = _search_limits(start, blank, ids, costs, tables, pairs, budget, moves, seed_cost, lower_cost)
+    baseline = _search_limits(start, blank, ids, costs, tables, pairs, budget, moves, seed_cost, lower_cost,
+                              progress=progress)
     best = _best_route(costs, trial, baseline)
     return best[0], best[1], trial[2] + baseline[2], max(trial[3], baseline[3])
 
@@ -256,7 +259,8 @@ def _best_route(costs, first, second):
     return min(first, second, key=rank)
 
 
-def _search_limits(start, blank, ids, costs, tables, pairs, budget, moves, cost, lower_cost, proofs=None):
+def _search_limits(start, blank, ids, costs, tables, pairs, budget, moves, cost, lower_cost, proofs=None,
+                   progress=None):
     total, stamp = 0, 1
     limit = lower_cost
     # После исчерпания контура его наименьшая превышенная оценка
@@ -270,6 +274,8 @@ def _search_limits(start, blank, ids, costs, tables, pairs, budget, moves, cost,
             return code, moves, total, limit
         if code == SOLVED:
             moves, cost = path, value
+            if progress is not None:
+                progress(moves, total, cost)
             break
         limit = value
     if not moves:

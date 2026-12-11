@@ -419,7 +419,7 @@ def search_bounded_4x4(board, costs, max_nodes, *, compact=True, use_perimeter=F
 
 def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimeter=False, use_beam=True,
                           use_weighted_pdb=False, incumbent=None, incumbent_rank=None, reflect=False,
-                          continuation=None):
+                          continuation=None, progress=None):
     """Переиспользует подготовку при запуске второго варианта A*."""
     blank = board.index(0)
     probe_expanded = 0
@@ -435,6 +435,7 @@ def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimete
 
     perimeter_limit = perimeter_size(max_nodes) if use_perimeter else 0
     perimeter = build_perimeter(costs, perimeter_limit) if perimeter_limit else None
+    full_limit = max_nodes
     max_nodes -= perimeter_limit
     walking, ids = _walking_args(board)
     args = (_pack(board, 4), blank, 4, 4, costs)
@@ -449,6 +450,8 @@ def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimete
             key = (sum(costs[d] for _, d in candidate), len(candidate))
             if cutoff is None or key < cutoff:
                 seed, cutoff = candidate, key
+                if progress is not None:
+                    progress(seed, probe_expanded + seed_expanded, 0)
     if use_beam and seed_expanded:
         candidate, visited = beam_path(args[0], args[1], costs, walking, ids, tables[2], seed_limit)
         seed_expanded += visited
@@ -456,6 +459,8 @@ def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimete
             key = (sum(costs[d] for _, d in candidate), len(candidate))
             if cutoff is None or key < cutoff:
                 seed, cutoff = candidate, key
+                if progress is not None:
+                    progress(seed, probe_expanded + seed_expanded, 0)
 
     weighted_args = ()
     unit_pdb = None
@@ -475,6 +480,8 @@ def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimete
         if exact[0] == SOLVED:
             yield exact
             return
+        if progress is not None and exact[1]:
+            progress(*exact[1:])
         prepared_expanded = exact[2]
     if unit_pdb is not None:
         if reflect:
@@ -491,9 +498,22 @@ def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimete
             if exact[0] == SOLVED:
                 yield exact
                 return
+            if progress is not None and exact[1]:
+                progress(*exact[1:])
             if frontier is not None and len(frontier[0]):
-                continuation.append((frontier[0], frontier[1][0], costs, walking, perimeter, weighted_args[0], unit_pdb,
-                                     reflected))
+                from .ida_frontier import continue_frontier
+
+                saved = (frontier[0], frontier[1][0], costs, walking, perimeter, weighted_args[0], unit_pdb, reflected)
+                _, first_path, nodes, first_bound = exact
+                trial = continue_frontier(saved, full_limit, first_path, first_bound, progress)
+                if trial[0] == SOLVED:
+                    yield trial[0], trial[1], nodes + trial[2], trial[3]
+                    return
+                if progress is not None and trial[1]:
+                    progress(trial[1], nodes + trial[2], trial[3])
+                continuation.append((saved, first_path, first_bound, (trial[0], trial[1], 0, trial[3])))
+                exact = exact[0], first_path, nodes + trial[2], first_bound
+                del saved
             del frontier
             prepared_expanded = exact[2]
         exact = _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, seed, cutoff,
@@ -501,6 +521,8 @@ def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimete
         if exact[0] == SOLVED:
             yield exact
             return
+        if progress is not None and exact[1]:
+            progress(*exact[1:])
         # Более сильная оценка меняет порядок обхода. Без доказательства
         # сохраняем результат прежнего поиска с его полным лимитом.
         prepared_expanded = exact[2]
