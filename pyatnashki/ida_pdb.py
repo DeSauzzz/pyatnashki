@@ -141,6 +141,12 @@ def cached_unit_pdb():
     return tables, groups[0], shifts[0]
 
 
+@lru_cache(maxsize=1)
+def reflected_unit_mapping():
+    groups, shifts = _pattern_mapping(PATTERNS)
+    return groups[1], shifts[1]
+
+
 def _pattern_mapping(patterns):
     groups = np.zeros((2, 16), dtype=np.int8)
     shifts = np.zeros_like(groups)

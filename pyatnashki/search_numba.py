@@ -1,5 +1,6 @@
 """Специализации общего A* для полей, упакованных в машинные слова."""
 from functools import lru_cache
+from math import gcd
 from sys import maxsize
 
 import numpy as np
@@ -11,10 +12,10 @@ from .compact import allocate_storage, grow_storage, slot_for
 from .native_search import active_native
 from .perimeter import build_perimeter, perimeter_size
 from .search import (DIRECTIONS, NODE_LIMIT, NOT_FOUND, SEED_WEIGHTS, SOLVED, _append_tail, _count,
-                     _directional_cost, _estimate_line, _line_detours, _lookup, _new_best, _pdb_slide,
-                     _pdb_start_cost, _queue_entry, _queue_metadata, _reconstruct, _reserve, _reweight_queue,
+                     _directional_cost, _estimate_line, _fixed_cost_steps, _line_detours, _lookup, _new_best, _pdb_slide,
+                     _pack_unit_keys, _pdb_start_cost, _queue_entry, _queue_metadata, _reconstruct, _reserve, _reweight_queue,
                      _save, _search, _slide, _tail_label, _tile_at, _unit_pdb_distance, _unit_pdb_key,
-                     _walking_extra, _walking_pdb_cost)
+                     _unpack_unit_keys, _walking_extra, _walking_pdb_cost)
 from .walking import walking_ids, walking_table
 
 # В каждом 64-битном слове помещается 12 пятибитных номеров фишек.
@@ -101,6 +102,31 @@ register_jitable(_unit_pdb_key)
 register_jitable(inline="always")(_unit_pdb_distance)
 register_jitable(inline="always")(_walking_pdb_cost)
 register_jitable(inline="always")(_directional_cost)
+register_jitable(_fixed_cost_steps)
+
+
+@overload(_pack_unit_keys, inline="always")
+def _pack_unit_keys_overload(first, reflected, reflected_pdb):
+    if isinstance(reflected_pdb, types.NoneType):
+        def single(first, reflected, reflected_pdb):
+            return first
+        return single
+
+    def pair(first, reflected, reflected_pdb):
+        return first, reflected
+    return pair
+
+
+@overload(_unpack_unit_keys, inline="always")
+def _unpack_unit_keys_overload(keys):
+    if isinstance(keys, types.BaseTuple):
+        def pair(keys):
+            return keys
+        return pair
+
+    def single(keys):
+        return keys, 0
+    return single
 
 
 @overload(_queue_entry, inline="always")
@@ -339,9 +365,10 @@ def _perimeter_arrays(perimeter):
 
 
 def _run_weighted(args, max_nodes, tables, *, weight=None, cutoff=None, keep_candidate=False, compact=False,
-                  perimeter=None, weighted_args=(), unit_pdb=None, phase_nodes=None):
+                  perimeter=None, weighted_args=(), unit_pdb=None, phase_nodes=None, reflected_pdb=None,
+                  fixed_pairs=None):
     backend = active_native()
-    if backend is not None:
+    if backend is not None and reflected_pdb is None and fixed_pairs is None:
         result = backend.astar(args, max_nodes, tables, weight=weight, cutoff=cutoff, keep_candidate=keep_candidate,
                                compact=compact, perimeter=perimeter, weighted_args=weighted_args,
                                unit_pdb=unit_pdb, phase_nodes=phase_nodes)
@@ -353,7 +380,8 @@ def _run_weighted(args, max_nodes, tables, *, weight=None, cutoff=None, keep_can
     if phase_nodes is not None:
         weighted_args = (*weighted_args, phase_nodes)
     return _search_jit(*args, max_nodes, *tables, weight, cutoff, keep_candidate, storage,
-                       perimeter, *weighted_args, unit_pdb=unit_pdb)
+                       perimeter, *weighted_args, unit_pdb=unit_pdb, reflected_pdb=reflected_pdb,
+                       fixed_pairs=fixed_pairs)
 
 
 def search_bounded_4x4(board, costs, max_nodes, *, compact=True, use_perimeter=False, use_beam=True,
@@ -364,7 +392,7 @@ def search_bounded_4x4(board, costs, max_nodes, *, compact=True, use_perimeter=F
 
 
 def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimeter=False, use_beam=True,
-                          use_weighted_pdb=False, incumbent=None, incumbent_rank=None):
+                          use_weighted_pdb=False, incumbent=None, incumbent_rank=None, reflect=False):
     """Переиспользует подготовку при запуске второго варианта A*."""
     blank = board.index(0)
     probe_expanded = 0
@@ -422,6 +450,16 @@ def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimete
             return
         prepared_expanded = exact[2]
     if unit_pdb is not None:
+        if reflect:
+            from .ida_pdb import reflected_unit_mapping
+
+            exact = _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, seed, cutoff,
+                                  prepared_expanded, unit_pdb=unit_pdb,
+                                  reflected_pdb=(unit_pdb[0], *reflected_unit_mapping()))
+            if exact[0] == SOLVED:
+                yield exact
+                return
+            prepared_expanded = exact[2]
         exact = _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, seed, cutoff,
                               prepared_expanded, unit_pdb=unit_pdb)
         if exact[0] == SOLVED:
@@ -441,13 +479,14 @@ def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimete
 
 
 def _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, seed, cutoff, seed_expanded,
-                  *, unit_pdb=None, phase_nodes=None):
+                  *, unit_pdb=None, phase_nodes=None, reflected_pdb=None, fixed_pairs=None):
     search_cutoff = cutoff
     if phase_nodes is not None and cutoff is None:
         search_cutoff = (maxsize, maxsize)
     code, moves, expanded, lower_cost = _run_weighted(
         args, max_nodes, tables, cutoff=search_cutoff, keep_candidate=True, compact=compact,
         perimeter=perimeter, weighted_args=weighted_args, unit_pdb=unit_pdb, phase_nodes=phase_nodes,
+        reflected_pdb=reflected_pdb, fixed_pairs=fixed_pairs,
     )
     if cutoff is not None:
         if code == NOT_FOUND:
@@ -455,3 +494,24 @@ def _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, se
         if code == NODE_LIMIT:
             return NODE_LIMIT, moves or seed, expanded + seed_expanded, min(cutoff[0], lower_cost)
     return code, moves, expanded + seed_expanded, lower_cost
+
+
+def prove_weighted_steps(board, costs, max_nodes, seed, cost):
+    from .ida_pdb import cached_unit_pdb
+    from .weighted_pdb import prepare_weighted_pdb
+
+    vertical, horizontal = costs[0] + costs[1], costs[2] + costs[3]
+    divisor = gcd(vertical, horizontal)
+    a, b = vertical // divisor, horizontal // divisor
+    # Ограничиваем произведение двух остатков при решении сравнения.
+    if max(a, b) >= 1 << 31:
+        return NODE_LIMIT, seed, 0, cost
+    pairs = (a, b, divisor, pow(a, -1, b))
+    reverse_limit = perimeter_size(max_nodes)
+    perimeter = build_perimeter(costs, reverse_limit) if reverse_limit else None
+    budget = min(150_000, max_nodes - reverse_limit)
+    walking, ids = _walking_args(board)
+    args = (_pack(board, 4), board.index(0), 4, 4, costs)
+    tables = (4, np.uint64(15), _conflict_table_4x4(), walking, ids)
+    return _bounded_pass(args, budget, tables, True, perimeter, prepare_weighted_pdb(board, costs), seed,
+                         (cost, len(seed)), 0, unit_pdb=cached_unit_pdb(), fixed_pairs=pairs)
