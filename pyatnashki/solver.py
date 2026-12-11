@@ -46,7 +46,7 @@ def solve_optimal(prob: Problem, max_nodes: int, *, ida_workers=1, pdb=DEFAULT_P
                          ida_workers=ida_workers, pdb=pdb)
 
 
-def solve_constructive(prob: Problem):
+def solve_constructive(prob: Problem, *, compare_strategies=False):
     """Возвращает полный путь для достижимого поля без доказательства оптимальности."""
     if not is_solvable(prob):
         return NOT_FOUND, []
@@ -56,7 +56,7 @@ def solve_constructive(prob: Problem):
 
     from .constructive import construct_moves
 
-    return SOLVED, construct_moves(prob.board, prob.N, prob.M, prob.cost)
+    return SOLVED, construct_moves(prob.board, prob.N, prob.M, prob.cost, compare_strategies=compare_strategies)
 
 
 def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB):

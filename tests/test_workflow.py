@@ -97,6 +97,27 @@ class PuzzleWorkflowTests(TestCase):
         with patch("pyatnashki.pipeline.solve_constructive", side_effect=AssertionError):
             self.assertEqual(self.process(board, constructive=True).result, "ORDER корректен")
 
+    def test_constructive_compare_preserves_rectangular_goal_and_cost(self):
+        rows, cols = 17, 19
+        board = list(range(1, rows * cols)) + [0]
+        blank = len(board) - 1
+        for offset in (-1, -cols, -1, -cols, 1, -cols, -1, -cols, 1, 1, cols, -1):
+            source = blank + offset
+            board[blank], board[source] = board[source], board[blank]
+            blank = source
+        lines = [" ".join(str(tile) if tile else "=" for tile in board[i:i + cols])
+                 for i in range(0, len(board), cols)]
+        for prices in ("3 1 2 1 /", "0 0 2 1 /", f"{10**20} 0 1 0 /"):
+            with self.subTest(prices=prices):
+                text = "\n".join(["DATA", f"SIZE {rows} {cols}", *lines, "/", "COST", prices])
+                baseline = self.process(text, 1, constructive=True)
+                candidate = self.process(text, 1, constructive=True, compare_strategies=True)
+                self.assertEqual(candidate.result, "собрано конструктивно")
+                self.assertEqual(candidate.P, rows * cols - 1)
+                self.assertLessEqual((candidate.cost, candidate.moves), (baseline.cost, baseline.moves))
+                checked = check_order(parse_text(candidate.text))
+                self.assertEqual((checked.code, checked.P, checked.cost), (0, candidate.P, candidate.cost))
+
     def test_large_cost_on_small_board_preserves_exact_arithmetic(self):
         problem = parse_text(
             "DATA\nSIZE 2 3\n1 2 3\n= 4 5\n/\nCOST\n0 0 100000000000000000000 0 /\n"

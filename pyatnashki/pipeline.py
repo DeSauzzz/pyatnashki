@@ -33,10 +33,10 @@ def _check_mode(prob, res):
         res.detail = " | ".join(filter(None, (res.detail, output.no_solution().strip())))
 
 
-def _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, constructive):
+def _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, constructive, compare_strategies):
     lower_cost = None
     if constructive:
-        code, moves = solve_constructive(prob)
+        code, moves = solve_constructive(prob, compare_strategies=compare_strategies)
     elif best_effort:
         code, moves, expanded, lower_cost = solve_best_effort(prob, max_nodes, ida_workers=ida_workers, pdb=pdb)
     else:
@@ -73,7 +73,7 @@ def _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, constructiv
 
 
 def process_file(path, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB,
-                 best_effort=False, constructive=False):
+                 best_effort=False, constructive=False, compare_strategies=False):
     """Возвращает TestResult; текст файла результата - в поле text."""
     t0 = time.perf_counter()
     res = TestResult(test=os.path.basename(path))
@@ -86,6 +86,6 @@ def process_file(path, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB,
         if prob.order is not None:
             _check_mode(prob, res)
         else:
-            _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, constructive)
+            _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, constructive, compare_strategies)
     res.time = f"{time.perf_counter() - t0:.3f}"
     return res

@@ -7,7 +7,7 @@ import numpy as np
 from numba import njit
 
 
-def construct_moves(board, rows, cols, costs):
+def construct_moves(board, rows, cols, costs, *, compare_strategies=False):
     """Solve a reachable rectangle with at least two rows and columns."""
     vertical = costs[0] + costs[1]
     horizontal = costs[2] + costs[3]
@@ -27,11 +27,44 @@ def construct_moves(board, rows, cols, costs):
     tables, finishes = _triple_tables_for(vertical, horizontal)
     codes = _triple_search(initial.copy(), rows, cols, tables, finishes,
                            vertical, horizontal, 2)
-    if rows * cols > 256 and weights_fit and codes.size >= 4:
-        from .route_polish import shorten_route
+    if rows * cols > 256 and codes.size >= 4:
+        if weights_fit:
+            from .route_polish import shorten_route
 
-        codes = shorten_route(initial, rows, cols, codes, vertical, horizontal)
+            codes = shorten_route(initial, rows, cols, codes, vertical, horizontal)
+        if compare_strategies:
+            if min(vertical, horizontal) == 0:
+                # With a free axis, favour routes that make more use of it
+                # instead of committing early to a large Manhattan decrease.
+                alternate = _triple_search(initial.copy(), rows, cols, tables, finishes,
+                                           vertical, horizontal, 1)
+            else:
+                alternate = _solve_transposed(initial, rows, cols, vertical, horizontal)
+            if weights_fit:
+                alternate = shorten_route(initial, rows, cols, alternate, vertical, horizontal)
+            if _route_key(alternate, costs) < _route_key(codes, costs):
+                codes = alternate
     return [(code >> 2, code & 3) for code in codes.tolist()]
+
+
+def _route_key(codes, costs):
+    counts = np.bincount(codes & 3, minlength=4)
+    return sum(int(count) * price for count, price in zip(counts, costs)), codes.size
+
+
+def _solve_transposed(board, rows, cols, vertical, horizontal):
+    """Run the same solver with rows and columns exchanged, including goals."""
+    targets = np.arange(board.size - 1, dtype=np.int32)
+    labels = np.empty(board.size, dtype=np.int32)
+    labels[0] = 0
+    labels[1:] = (targets % cols) * rows + targets // cols + 1
+    transposed = labels[board.reshape(rows, cols).T.ravel()]
+    tables, finishes = _triple_tables_for(horizontal, vertical)
+    codes = _triple_search(transposed, cols, rows, tables, finishes,
+                           horizontal, vertical, 2)
+    transposed_targets = (codes >> 2) - 1
+    tiles = (transposed_targets % rows) * cols + transposed_targets // rows + 1
+    return (tiles << 2) | ((codes & 3) ^ 2)
 
 
 @njit(cache=True)
@@ -164,11 +197,44 @@ def _tile_distances(origin, goal, cols, locked, distances, queue):
 
 
 @njit(cache=True)
+def _monotone_tile_paths(origin, goal, cols, locked, distances):
+    """Mark Manhattan-shortest paths inside the rectangle from goal to origin.
+
+    Such paths also minimize any nonnegative axis weights, then step count.
+    """
+    origin_row, origin_col = divmod(origin, cols)
+    goal_row, goal_col = divmod(goal, cols)
+    row_count = abs(origin_row - goal_row) + 1
+    col_count = abs(origin_col - goal_col) + 1
+    row_step = cols if origin_row >= goal_row else -cols
+    col_step = 1 if origin_col >= goal_col else -1
+    for r in range(row_count):
+        cell = goal + r * row_step
+        for c in range(col_count):
+            reachable = ((r == 0 and c == 0)
+                         or (r > 0 and distances[cell - row_step] >= 0)
+                         or (c > 0 and distances[cell - col_step] >= 0))
+            distances[cell] = r + c if reachable and not locked[cell] else -1
+            cell += col_step
+    return distances[origin] >= 0
+
+
+@njit(cache=True, inline="always")
+def _toward_goal(current, nxt, direction, goal_row, goal_col, cols):
+    if direction < 2:
+        line = current // cols
+        target = goal_row
+        next_line = nxt // cols
+    else:
+        line = current % cols
+        target = goal_col
+        next_line = nxt % cols
+    return abs(next_line - target) < abs(line - target)
+
+
+@njit(cache=True)
 def _md_change(tile, source, destination, cols):
-    goal = tile - 1
-    gr, gc = goal // cols, goal % cols
-    return (abs(destination // cols - gr) + abs(destination % cols - gc)
-            - abs(source // cols - gr) - abs(source % cols - gc))
+    return _w_weighted_change(tile, source, destination, cols, 1, 1)
 
 
 @njit(cache=True)
@@ -266,16 +332,20 @@ def _place_tile(tile, goal, board, positions, blank, cols, locked,
         return blank, log, count, stamp
     if locked[goal] or locked[origin]:
         return blank, log, -1, stamp
-    if _tile_distances(origin, goal, cols, locked, tile_path, queue) < 0:
+    monotone = _monotone_tile_paths(origin, goal, cols, locked, tile_path)
+    if not monotone and _tile_distances(origin, goal, cols, locked, tile_path, queue) < 0:
         return blank, log, -1, stamp
     rows = board.size // cols
+    goal_row, goal_col = divmod(goal, cols)
     destinations = np.empty(4, dtype=np.int32)
     while int(positions[tile]) != goal:
         current = int(positions[tile])
         n = 0
         for direction in range(4):
             nxt = _adjacent(current, direction, rows, cols)
-            if nxt >= 0 and tile_path[nxt] == tile_path[current] - 1:
+            if (nxt >= 0
+                    and (not monotone or _toward_goal(current, nxt, direction, goal_row, goal_col, cols))
+                    and tile_path[nxt] == tile_path[current] - 1):
                 destinations[n] = nxt
                 n += 1
         stamp += 1
@@ -800,12 +870,16 @@ def _w_heap_pop(heap, where, count, distance, steps):
     return result, count
 
 
-@njit(cache=True)
+@njit(cache=True, inline="always")
 def _w_weighted_change(tile, source, destination, cols, vertical, horizontal):
+    """Manhattan change for one adjacent slide. Only one axis changes."""
     goal = tile - 1
-    gr, gc = goal // cols, goal % cols
-    return (vertical * (abs(destination // cols - gr) - abs(source // cols - gr))
-            + horizontal * (abs(destination % cols - gc) - abs(source % cols - gc)))
+    if abs(destination - source) == cols:
+        before, target, weight = source // cols, goal // cols, vertical
+    else:
+        before, target, weight = source % cols, goal % cols, horizontal
+    closer = (before < target) if destination > source else (before > target)
+    return -weight if closer else weight
 
 
 @njit(cache=True)
@@ -957,11 +1031,16 @@ def _w_put_tile(tile, goal, board, positions, blank, cols, locked, scratch,
     origin = int(positions[tile])
     if origin == goal:
         return blank, log, count, stamp
-    if not _w_tile_costs(origin, goal, cols, locked, scratch, vertical, horizontal):
+    if locked[goal] or locked[origin]:
+        return blank, log, -1, stamp
+    monotone_distances = scratch[3]
+    monotone = _monotone_tile_paths(origin, goal, cols, locked, monotone_distances)
+    if not monotone and not _w_tile_costs(origin, goal, cols, locked, scratch, vertical, horizontal):
         return blank, log, -1, stamp
     td, ts = scratch[11], scratch[12]
     destinations = np.empty(4, dtype=np.int32)
     rows = board.size // cols
+    goal_row, goal_col = divmod(goal, cols)
     while int(positions[tile]) != goal:
         current = int(positions[tile])
         n = 0
@@ -970,8 +1049,14 @@ def _w_put_tile(tile, goal, board, positions, blank, cols, locked, scratch,
             nxt = _adjacent(current, direction, rows, cols)
             if nxt < 0 or locked[nxt]:
                 continue
-            weight = vertical if direction < 2 else horizontal
-            if td[nxt] != _w_inf and weight + td[nxt] == td[current] and int(ts[nxt]) + 1 == ts[current]:
+            if monotone:
+                follows_path = (_toward_goal(current, nxt, direction, goal_row, goal_col, cols)
+                                and monotone_distances[nxt] == monotone_distances[current] - 1)
+            else:
+                weight = vertical if direction < 2 else horizontal
+                follows_path = (td[nxt] != _w_inf and weight + td[nxt] == td[current]
+                                and int(ts[nxt]) + 1 == ts[current])
+            if follows_path:
                 destinations[n] = nxt
                 n += 1
         length, _, _, chosen, stamp = _blank_many_weighted(

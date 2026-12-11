@@ -29,6 +29,8 @@ def main(argv=None):
                       help="сохранить допустимое решение при лимите поиска на 4 × 4 с разными тарифами по осям")
     mode.add_argument("--constructive", action="store_true",
                       help="собрать поле послойно без доказательства оптимальности")
+    mode.add_argument("--constructive-compare", action="store_true",
+                      help="на больших полях сравнить два порядка послойной сборки")
     ap.add_argument("--ida-workers", type=int, default=1,
                     help="число потоков IDA* для сложных полей 4 × 4 (по умолчанию 1)")
     ap.add_argument("--pdb", choices=PDB_CHOICES, default=DEFAULT_PDB,
@@ -50,7 +52,9 @@ def main(argv=None):
     for path in files:
         try:
             res = process_file(path, args.max_nodes, ida_workers=args.ida_workers, pdb=args.pdb,
-                               best_effort=args.best_effort, constructive=args.constructive)
+                               best_effort=args.best_effort,
+                               constructive=args.constructive or args.constructive_compare,
+                               compare_strategies=args.constructive_compare)
         except PDBCacheError as error:
             ap.exit(2, f"{ap.prog}: {error}\n")
         name = os.path.splitext(os.path.basename(path))[0] + "_result.txt"
