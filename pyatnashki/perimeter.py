@@ -1,4 +1,4 @@
-"""Точные пути к цели для небольшого обратного поиска на поле 4 × 4."""
+"""Точные пути к цели, построенные обратным поиском."""
 from functools import lru_cache
 from heapq import heappop, heappush
 
@@ -12,11 +12,9 @@ def perimeter_size(max_nodes):
     return min(20_000, max_nodes // 8)
 
 
-@lru_cache(maxsize=4)
 @njit(cache=True)
-def build_perimeter(costs, limit):
-    goal = np.uint64(0x0FEDCBA987654321)
-    queue = [(0, 0, goal, 15)]
+def _build_perimeter(costs, limit, goal=np.uint64(0x0FEDCBA987654321), side=4):
+    queue = [(0, 0, goal, side * side - 1)]
     pending = {goal: (0, 0, -1)}
     settled = {np.uint64(0): (0, 0, -1)}
     settled.pop(np.uint64(0))
@@ -29,12 +27,12 @@ def build_perimeter(costs, limit):
         del pending[state]
         if len(settled) == limit:
             break
-        row, col = divmod(blank, 4)
+        row, col = divmod(blank, side)
         for direction, (dr, dc) in enumerate(DIRECTIONS):
             r, c = row - dr, col - dc
-            if not (0 <= r < 4 and 0 <= c < 4):
+            if not (0 <= r < side and 0 <= c < side):
                 continue
-            dest = r * 4 + c
+            dest = r * side + c
             tile = (state >> (4 * dest)) & np.uint64(15)
             neighbor = state ^ ((tile << (4 * blank)) | (tile << (4 * dest)))
             if neighbor in settled:
@@ -46,3 +44,6 @@ def build_perimeter(costs, limit):
                 pending[neighbor] = (candidate[0], candidate[1], direction ^ 1)
                 heappush(queue, (candidate[0], candidate[1], neighbor, dest))
     return settled
+
+
+build_perimeter = lru_cache(maxsize=4)(_build_perimeter)

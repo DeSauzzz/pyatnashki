@@ -302,8 +302,9 @@ class PuzzleWorkflowTests(TestCase):
     def test_portfolio_keeps_baseline_when_reweighted_search_finds_worse_path(self):
         text = ("DATA\nSIZE 4 4\n14 13 4 5\n10 = 1 8\n7 6 3 12\n11 15 9 2\n/\n"
                 "COST\n1 1 1 2 /\n")
-        baseline = self.process(text, max_nodes=100_000, perimeter=True, weighted_pdb=True)
-        portfolio = self.process(text, max_nodes=100_000, portfolio=True)
+        with patch("pyatnashki.ida_pdb.cached_unit_pdb", return_value=None):
+            baseline = self.process(text, max_nodes=100_000, perimeter=True, weighted_pdb=True)
+            portfolio = self.process(text, max_nodes=100_000, portfolio=True)
         self.assertEqual((portfolio.F, portfolio.moves), (1436, 52))
         self.assertEqual(portfolio.text, baseline.text)
 
@@ -432,6 +433,49 @@ class PuzzleWorkflowTests(TestCase):
                 self.assertLess(solved.moves, base.moves)
                 checked = check_order(parse_text(solved.text))
                 self.assertEqual((checked.code, checked.P, checked.F), (0, 15, score))
+
+    def test_portfolio_proves_a_higher_score_using_reflected_pdb(self):
+        from pyatnashki.ida_pdb import _prepare
+
+        _prepare()
+        text = ("DATA\nSIZE 4 4\n1 = 2 6\n5 9 13 4\n10 14 7 3\n11 12 15 8\n/\n"
+                "COST\n1 1 3 3 /\n")
+        base = self.process(text, max_nodes=45_000, weighted_pdb=True, perimeter=True)
+        result = self.process(text, max_nodes=45_000, portfolio=True)
+        self.assertGreater(result.F, base.F)
+        self.assertEqual((result.result, result.F, result.moves), ("решено", 1423, 41))
+        self.assertEqual(check_order(parse_text(result.text)).F, result.F)
+
+    def test_fixed_cost_proof_shortens_a_route_on_two_paid_axes(self):
+        from pyatnashki.search_numba import prove_weighted_steps
+        from pyatnashki.validator import validate_order
+
+        text = ("DATA\nSIZE 4 4\n= 6 4 8\n5 3 11 7\n2 1 12 15\n9 13 10 14\n/\nCOST\n1 1 2 2 /\n"
+                "ORDER\n5 U\n2 U\n9 U\n13 L\n10 L\n14 L\n15 D\n12 R\n11 D\n7 L\n8 D\n4 R\n"
+                "6 R\n3 U\n1 U\n10 U\n14 L\n11 D\n7 D\n6 D\n3 R\n1 U\n2 R\n5 D\n1 L\n"
+                "2 U\n6 L\n7 U\n11 U\n15 L\n/\n")
+        problem = parse_text(text)
+        self.assertEqual((len(problem.order), check_order(problem).cost), (30, 43))
+        code, path, _, cost = prove_weighted_steps(problem.board, tuple(problem.cost), 4096, problem.order, 43)
+        self.assertEqual((code, len(path), cost), (SOLVED, 28, 43))
+        checked = validate_order(problem, path)
+        self.assertEqual((checked.code, checked.P, checked.cost), (0, 15, 43))
+
+    def test_batch_3x3_reuses_policy_for_proportional_costs(self):
+        from pyatnashki.batch_3x3 import _policy
+
+        _policy.cache_clear()
+        self.addCleanup(_policy.cache_clear)
+        for costs in ("2 1 1 1", "8 1 4 2"):
+            text = f"DATA\nSIZE 3 3\n1 8 2\n= 6 3\n4 7 5\n/\nCOST\n{costs} /\n"
+            result = self.process(text, max_nodes=181_440, batch_3x3=True)
+            base = self.process(text, max_nodes=181_440)
+            self.assertEqual((result.result, result.F, result.moves), ("решено", base.F, base.moves))
+            checked = check_order(parse_text(result.text))
+            self.assertEqual((checked.code, checked.P, checked.F), (0, 8, base.F))
+        self.assertEqual(_policy.cache_info().misses, 1)
+        with patch("pyatnashki.batch_3x3._policy", side_effect=AssertionError):
+            self.assertEqual(self.process(text, max_nodes=1, batch_3x3=True).result, "превышен лимит узлов")
 
     def test_parallel_ida_keeps_optimal_length_and_node_limit(self):
         from numba import config, get_num_threads

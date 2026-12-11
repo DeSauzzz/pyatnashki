@@ -77,14 +77,15 @@ def _walking_extra(projection, distances, pair_costs, bonus):
     return 2 * bonus, min(pair_costs) * bonus
 
 
-def _unit_pdb_key(state, unit_pdb):
+def _unit_pdb_key(state, unit_pdb, reflected=False):
     _, groups, shifts = unit_pdb
     key = 0
     # В 60 битах хранятся позиции 15 фишек, по 24 бита на большую группу.
     for cell in range(16):
         tile = _tile_at(state, cell, 4, 15)
         if tile:
-            key |= cell << (24 * int(groups[tile]) + int(shifts[tile]))
+            position = (cell % 4) * 4 + cell // 4 if reflected else cell
+            key |= position << (24 * int(groups[tile]) + int(shifts[tile]))
     return key
 
 
@@ -92,6 +93,14 @@ def _unit_pdb_distance(key, unit_pdb):
     tables, _, _ = unit_pdb
     mask = (1 << 24) - 1
     return int(tables[0][key & mask]) + int(tables[1][(key >> 24) & mask]) + int(tables[2][key >> 48])
+
+
+def _pack_unit_keys(first, reflected, reflected_pdb):
+    return first if reflected_pdb is None else (first, reflected)
+
+
+def _unpack_unit_keys(keys):
+    return keys if isinstance(keys, tuple) else (keys, 0)
 
 
 def _walking_pdb_cost(key, remaining_steps, axes_cost, cheapest_pair, unit_pdb):
@@ -169,6 +178,36 @@ def _directional_cost(projection_cost, blank, costs):
     return (projection_cost + offset) // 2
 
 
+def _fixed_cost_steps(projection, distances, blank, costs, budget, pairs, steps):
+    row, col = divmod(blank, 4)
+    min_vertical = (projection >> _AXIS_STEPS_SHIFT) & ((1 << _AXIS_STEPS_BITS) - 1)
+    min_horizontal = projection >> (_AXIS_STEPS_SHIFT + _AXIS_STEPS_BITS)
+    vertical = max(int(distances[projection & _WALK_INDEX_MASK]), min_vertical)
+    horizontal = max(int(distances[(projection >> _WALK_INDEX_BITS) & _WALK_INDEX_MASK]), min_horizontal)
+    a, b, divisor, inverse = pairs
+    offset = (row - 3) * (costs[1] - costs[0]) + (col - 3) * (costs[3] - costs[2])
+    twice = 2 * budget - offset - divisor * (a * vertical + b * horizontal)
+    if twice < 0 or twice % (2 * divisor):
+        return -1
+    # После осевых минимумов остаются пары сдвигов a*x + b*y = remaining.
+    remaining = twice // (2 * divisor)
+    x = (remaining % b) * inverse % b
+    y = (remaining - a * x) // b
+    if y < 0:
+        return -1
+    # (x + b*k, y - a*k) перечисляет все допустимые пары.
+    first = x + y
+    last = first + (b - a) * (y // a)
+    minimum = min(first, last)
+    needed = max(0, (steps - vertical - horizontal + 1) // 2)
+    if needed > max(first, last):
+        return -1
+    if needed > minimum:
+        stride = abs(a - b)
+        minimum += (needed - minimum + stride - 1) // stride * stride
+    return vertical + horizontal + 2 * minimum
+
+
 def _reconstruct(best, state, blank, width, mask):
     moves = []
     _, _, previous_blank, direction = _lookup(best, state)
@@ -235,7 +274,8 @@ def direct_path(board, blank, rows, cols, max_nodes):
 
 def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
             walking=None, initial_ids=(0, 0), weight=None, cutoff=None, keep_candidate=False, storage=None,
-            perimeter=None, weighted_pdb=None, pdb_key=0, phase_nodes=None, unit_pdb=None):
+            perimeter=None, weighted_pdb=None, pdb_key=0, phase_nodes=None, unit_pdb=None,
+            reflected_pdb=None, fixed_pairs=None):
     n = rows * cols
     coordinates = [divmod(i, cols) for i in range(n)]
     neighbors = [
@@ -304,10 +344,17 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
     priority = first_cost
     if weighted_pdb is not None:
         priority = max(priority, _directional_cost(projection_cost, blank, costs))
-    unit_key = 0
+    first_unit_key = 0
     if unit_pdb is not None:
-        unit_key = _unit_pdb_key(start, unit_pdb)
-        priority = max(priority, _walking_pdb_cost(unit_key, first_steps, first_cost, cheapest_pair, unit_pdb))
+        first_unit_key = _unit_pdb_key(start, unit_pdb)
+        priority = max(priority, _walking_pdb_cost(first_unit_key, first_steps, first_cost, cheapest_pair, unit_pdb))
+    reflected_key = 0
+    if reflected_pdb is not None:
+        reflected_key = _unit_pdb_key(start, reflected_pdb, reflected=True)
+        priority = max(priority, _walking_pdb_cost(
+            reflected_key, first_steps, first_cost, cheapest_pair, reflected_pdb,
+        ))
+    unit_key = _pack_unit_keys(first_unit_key, reflected_key, reflected_pdb)
     initial_lower = priority
     active_weight = 1 if weight is None else weight
     if phase_nodes is not None:
@@ -443,13 +490,33 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
                 if best_label is not None and (next_priority, estimated_steps) >= best_label:
                     continue
                 _, groups, shifts = unit_pdb
-                next_unit_key ^= (blank ^ dest) << (24 * int(groups[tile]) + int(shifts[tile]))
+                delta = blank ^ dest
+                first_key, ref_key = _unpack_unit_keys(unit_key)
+                first_key ^= delta << (24 * int(groups[tile]) + int(shifts[tile]))
                 next_priority = max(next_priority, _walking_pdb_cost(
-                    next_unit_key, estimated_steps - next_depth, estimated_cost, cheapest_pair, unit_pdb,
+                    first_key, estimated_steps - next_depth, estimated_cost, cheapest_pair, unit_pdb,
                 ))
+                if reflected_pdb is not None:
+                    _, ref_groups, ref_shifts = reflected_pdb
+                    ref_delta = ((delta & 3) << 2) | (delta >> 2)
+                    ref_key ^= ref_delta << (24 * int(ref_groups[tile]) + int(ref_shifts[tile]))
+                    if best_label is None or (next_priority, estimated_steps) < best_label:
+                        next_priority = max(next_priority, _walking_pdb_cost(
+                            ref_key, estimated_steps - next_depth, estimated_cost, cheapest_pair, reflected_pdb,
+                        ))
+                next_unit_key = _pack_unit_keys(first_key, ref_key, reflected_pdb)
             if best_label is not None:
                 if (next_priority, estimated_steps) >= best_label:
                     continue
+                if fixed_pairs is not None and not has_tail:
+                    remaining = estimated_steps - next_depth
+                    if unit_pdb is not None:
+                        key_for_bound, _ = _unpack_unit_keys(next_unit_key)
+                        remaining = max(remaining, int(_unit_pdb_distance(key_for_bound, unit_pdb)))
+                    allowed = _fixed_cost_steps(next_projection, distances, dest, costs,
+                                                best_label[0] - next_cost, fixed_pairs, remaining)
+                    if allowed < 0 or next_depth + allowed >= best_label[1]:
+                        continue
                 if known_cost < 0 and _count(best) >= max_nodes:
                     # f_cost извлечённого узла остаётся нижней границей:
                     # его ветвь ещё не просмотрена полностью.

@@ -38,10 +38,19 @@ def cost_of(cost: List[int], counts: List[int]) -> int:
     return sum(c * k for c, k in zip(cost, counts))
 
 
-def solve_optimal(prob: Problem, max_nodes: int, *, ida_workers=1, pdb=DEFAULT_PDB):
+def solve_optimal(prob: Problem, max_nodes: int, *, ida_workers=1, pdb=DEFAULT_PDB, batch_3x3=False):
     """Возвращает (код, ходы, раскрытые узлы)."""
     if not is_solvable(prob):
         return NOT_FOUND, [], 0
+    if batch_3x3 and prob.N == prob.M == 3:
+        from .batch_3x3 import solve_batch_3x3
+
+        direct = direct_path(prob.board, prob.board.index(0), 3, 3, max_nodes)
+        if direct is not None:
+            return direct
+        result = solve_batch_3x3(prob.board, prob.cost, max_nodes)
+        if result is not None:
+            return result
     return shortest_path(prob.board, prob.N, prob.M, prob.cost, max_nodes,
                          ida_workers=ida_workers, pdb=pdb)
 
@@ -74,7 +83,7 @@ def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perime
     perimeter = perimeter or portfolio
     passes = search_bounded_passes(prob.board, costs, max_nodes, use_perimeter=perimeter,
                                   use_weighted_pdb=weighted_pdb or portfolio, incumbent=incumbent,
-                                  incumbent_rank=incumbent_rank)
+                                  incumbent_rank=incumbent_rank, reflect=portfolio)
     result = next(passes)
     if result[0] != NODE_LIMIT:
         return result
@@ -105,11 +114,16 @@ def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB, perime
     if incumbent is not None and result[0] == NODE_LIMIT:
         result = _best_valid_result(prob, result, (NODE_LIMIT, incumbent, result[2], lower_cost))
     code, moves, expanded, lower_cost = result
-    if (portfolio and free_axis and code == NODE_LIMIT and moves
+    if (portfolio and code == NODE_LIMIT and moves
             and sum(costs[d] for _, d in moves) == lower_cost):
-        from .free_axis import prove_free_axis_steps
+        if free_axis:
+            from .free_axis import prove_free_axis_steps
 
-        proof, candidate, visited = prove_free_axis_steps(prob.board, costs, moves, max_nodes)
+            proof, candidate, visited = prove_free_axis_steps(prob.board, costs, moves, max_nodes)
+        else:
+            from .search_numba import prove_weighted_steps
+
+            proof, candidate, visited, _ = prove_weighted_steps(prob.board, costs, max_nodes, moves, lower_cost)
         result = code, moves, expanded + visited, lower_cost
         if proof == SOLVED:
             result = _best_valid_result(prob, result, (SOLVED, candidate, expanded + visited, lower_cost))

@@ -9,6 +9,7 @@ from pyatnashki.cli import main
 from pyatnashki.model import Problem
 from pyatnashki.native_search import LIBRARY_PATH, active_native, native_backend
 from pyatnashki.search import NODE_LIMIT, SOLVED
+from pyatnashki.search_numba import _search_jit
 from pyatnashki.solver import solve_best_effort, solve_optimal
 
 
@@ -45,8 +46,10 @@ class NativeSearchTests(TestCase):
         self.assertEqual([result[0] for result in expected], [NODE_LIMIT, SOLVED])
         with native_backend():
             self.assertIsNotNone(active_native())
-            with patch("pyatnashki.search_numba._search_jit", side_effect=AssertionError):
+            with patch("pyatnashki.search_numba._search_jit", wraps=_search_jit) as jit:
                 self.assertEqual([solve_best_effort(problem, limit, portfolio=True) for limit in limits], expected)
+                for call in jit.call_args_list:
+                    self.assertTrue(call.kwargs["reflected_pdb"] is not None or call.kwargs["fixed_pairs"] is not None)
         self.assertIsNone(active_native())
 
     def test_ida_663_uses_native_after_astar_probe(self):

@@ -39,6 +39,8 @@ def main(argv=None):
     ap.add_argument("--parberry", action="store_true",
                     help="после исчерпания лимита сравнить найденный ORDER со сборкой Парберри на взвешенном поле 4 × 4")
     ap.add_argument("--incumbent", type=Path, help="файл с прежним ORDER или каталог прежних результатов для 4 × 4")
+    ap.add_argument("--batch-3x3", action="store_true",
+                    help="переиспользовать точные обратные таблицы для больших серий полей 3 × 3")
     ap.add_argument("--native", action="store_true",
                     help="использовать C++ для взвешенного A* и последовательного IDA* 6–6–3 на поле 4 × 4")
     ap.add_argument("--ida-workers", type=int, default=1,
@@ -75,7 +77,8 @@ def _run(args):
         res = process_file(path, args.max_nodes, ida_workers=args.ida_workers, pdb=args.pdb,
                            best_effort=args.best_effort, perimeter=args.perimeter,
                            weighted_pdb=args.weighted_pdb, portfolio=args.portfolio,
-                           refine_segments=args.refine_segments, parberry=args.parberry, incumbent=args.incumbent)
+                           refine_segments=args.refine_segments, parberry=args.parberry, incumbent=args.incumbent,
+                           batch_3x3=args.batch_3x3)
         name = os.path.splitext(os.path.basename(path))[0] + "_result.txt"
         with open(os.path.join(outdir, name), "w", encoding="utf-8") as f:
             f.write(res.text)
