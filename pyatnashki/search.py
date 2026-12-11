@@ -77,6 +77,29 @@ def _walking_extra(projection, distances, pair_costs, bonus):
     return 2 * bonus, min(pair_costs) * bonus
 
 
+def _walking_pdb_cost(state, remaining_steps, axes_cost, cheapest_pair, unit_pdb):
+    if remaining_steps == 0:
+        return axes_cost
+    tables, groups, shifts = unit_pdb
+    first = second = third = 0
+    for cell in range(16):
+        tile = _tile_at(state, cell, 4, 15)
+        if tile:
+            position = cell << shifts[tile]
+            group = groups[tile]
+            if group == 0:
+                first |= position
+            elif group == 1:
+                second |= position
+            else:
+                third |= position
+    pdb_steps = int(tables[0][first]) + int(tables[1][second]) + int(tables[2][third])
+    # Чётность числа ходов по каждой оси фиксирована. Оценка по осям
+    # уже оплатила remaining_steps ходов, включая поправку на последний ход.
+    extra_pairs = (max(0, pdb_steps - remaining_steps) + 1) // 2
+    return axes_cost + extra_pairs * cheapest_pair
+
+
 def _new_best(start, storage):
     return {start: (0, 0, -1, -1)}
 
@@ -207,7 +230,7 @@ def direct_path(board, blank, rows, cols, max_nodes):
 
 def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
             walking=None, initial_ids=(0, 0), weight=None, cutoff=None, keep_candidate=False, storage=None,
-            perimeter=None, weighted_pdb=None, pdb_key=0, phase_nodes=None):
+            perimeter=None, weighted_pdb=None, pdb_key=0, phase_nodes=None, unit_pdb=None):
     n = rows * cols
     coordinates = [divmod(i, cols) for i in range(n)]
     neighbors = [
@@ -276,6 +299,8 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
     priority = first_cost
     if weighted_pdb is not None:
         priority = max(priority, _directional_cost(projection_cost, blank, costs))
+    if unit_pdb is not None:
+        priority = max(priority, _walking_pdb_cost(start, first_steps, first_cost, cheapest_pair, unit_pdb))
     initial_lower = priority
     active_weight = 1 if weight is None else weight
     if phase_nodes is not None:
@@ -406,6 +431,12 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
             next_priority = estimated_cost
             if weighted_pdb is not None:
                 next_priority = max(next_priority, next_cost + _directional_cost(next_projection_cost, dest, costs))
+            if unit_pdb is not None and not has_tail:
+                if best_label is not None and (next_priority, estimated_steps) >= best_label:
+                    continue
+                next_priority = max(next_priority, _walking_pdb_cost(
+                    successor, estimated_steps - next_depth, estimated_cost, cheapest_pair, unit_pdb,
+                ))
             if best_label is not None:
                 if (next_priority, estimated_steps) >= best_label:
                     continue
