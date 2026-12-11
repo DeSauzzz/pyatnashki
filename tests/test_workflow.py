@@ -460,6 +460,36 @@ class PuzzleWorkflowTests(TestCase):
         checked = check_order(parse_text(result.text))
         self.assertEqual((checked.code, checked.P, checked.F), (0, 15, 1165))
 
+    def test_weighted_ida_resumes_astar_frontier_at_small_budget(self):
+        from pyatnashki.ida_pdb import _prepare
+
+        _prepare()
+        text = ("DATA\nSIZE 4 4\n2 6 3 8\n13 5 7 11\n9 = 1 4\n10 14 12 15\n/\n"
+                "COST\n7 1 3 7 /\n")
+        baseline = self.process(text, max_nodes=750, portfolio=True)
+        result = self.process(text, max_nodes=750, weighted_ida=True)
+        self.assertEqual(baseline.result, "превышен лимит узлов")
+        self.assertEqual((result.result, result.F, result.moves), ("решено", 1335, 37))
+        checked = check_order(parse_text(result.text))
+        self.assertEqual((checked.code, checked.P, checked.F), (0, 15, 1335))
+
+    def test_weighted_ida_reuses_completed_cost_subtrees(self):
+        from pyatnashki.ida_pdb import _prepare
+        from pyatnashki.solver import solve_best_effort
+        from pyatnashki.validator import validate_order
+        from pyatnashki.weighted_ida import search_weighted_ida
+
+        _prepare()
+        problem = parse_text("DATA\nSIZE 4 4\n10 = 3 15\n9 7 6 12\n1 13 2 11\n8 4 5 14\n/\nCOST\n7 1 3 7 /\n")
+        status, seed, _, lower = solve_best_effort(problem, 10_000, portfolio=True)
+        self.assertEqual(status, NODE_LIMIT)
+        args = (problem.board, tuple(problem.cost), 10_000, seed, lower)
+        self.assertEqual(search_weighted_ida(*args, use_proofs=False)[0], NODE_LIMIT)
+        code, moves, _, cost = search_weighted_ida(*args)
+        score = validate_order(problem, moves)
+        self.assertEqual((code, len(moves), cost), (SOLVED, 51, 233))
+        self.assertEqual((score.code, score.P, score.F), (0, 15, 1267))
+
     def test_fixed_cost_proof_shortens_a_route_on_two_paid_axes(self):
         from pyatnashki.search_numba import prove_weighted_steps
         from pyatnashki.validator import validate_order

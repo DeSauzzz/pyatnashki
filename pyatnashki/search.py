@@ -150,6 +150,10 @@ def _queue_metadata(entry):
     return entry[0], 0, 0, 0
 
 
+def _capture_frontier(queue, active, best, target):
+    pass
+
+
 def _reweight_queue(queue, old_weight, weight, weighted_pdb, unit_pdb):
     for i, entry in enumerate(queue):
         priority, steps, neg_depth, cost, state, blank = entry[:6]
@@ -275,7 +279,7 @@ def direct_path(board, blank, rows, cols, max_nodes):
 def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
             walking=None, initial_ids=(0, 0), weight=None, cutoff=None, keep_candidate=False, storage=None,
             perimeter=None, weighted_pdb=None, pdb_key=0, phase_nodes=None, unit_pdb=None,
-            reflected_pdb=None, fixed_pairs=None):
+            reflected_pdb=None, fixed_pairs=None, frontier=None):
     n = rows * cols
     coordinates = [divmod(i, cols) for i in range(n)]
     neighbors = [
@@ -433,6 +437,8 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
                     moves = _reconstruct(best, saved_goal, saved_blank, width, mask)
                     if perimeter is not None:
                         _append_tail(perimeter, saved_goal, saved_blank, width, mask, moves)
+                if frontier is not None:
+                    _capture_frontier(queue, entry, best, frontier)
                 return NODE_LIMIT, moves, expanded, priority
 
             # Только сдвинутая фишка меняет своё манхэттенское расстояние.
@@ -526,6 +532,8 @@ def _search(start, blank, rows, cols, costs, max_nodes, width, mask, table=None,
                         moves = _reconstruct(best, saved_goal, saved_blank, width, mask)
                         if perimeter is not None:
                             _append_tail(perimeter, saved_goal, saved_blank, width, mask, moves)
+                    if frontier is not None:
+                        _capture_frontier(queue, entry, best, frontier)
                     return NODE_LIMIT, moves, expanded, priority
             if storage is not None and known_cost < 0:
                 best = _reserve(best, max_nodes)
