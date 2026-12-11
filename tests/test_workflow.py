@@ -324,6 +324,20 @@ class PuzzleWorkflowTests(TestCase):
         self.assertEqual(result.detail, "раскрыто узлов 0")
         self.assertEqual(check_order(parse_text(result.text)).code, 0)
 
+    def test_perimeter_reuses_tables_for_four_tariff_and_size_pairs(self):
+        from pyatnashki.perimeter import build_perimeter
+
+        build_perimeter.cache_clear()
+        self.addCleanup(build_perimeter.cache_clear)
+        first = (1, 2, 3, 4)
+        second = (4, 3, 2, 1)
+        keys = [(first, 32), (second, 32), (first, 64), (second, 64)]
+        tables = [build_perimeter(costs, size) for costs, size in keys]
+        for (costs, size), table in zip(keys, tables):
+            self.assertIs(build_perimeter(costs, size), table)
+            self.assertEqual(len(table), size)
+        self.assertEqual(build_perimeter.cache_info().misses, 4)
+
     def test_perimeter_improves_score_under_the_same_limit(self):
         text = ("DATA\nSIZE 4 4\n13 15 12 14\n7 10 = 9\n4 8 5 6\n11 2 1 3\n/\n"
                 "COST\n0 2 8 5 /\n")
