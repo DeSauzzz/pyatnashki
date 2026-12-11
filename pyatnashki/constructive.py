@@ -30,8 +30,10 @@ def construct_moves(board, rows, cols, costs, *, compare_strategies=False):
     if rows * cols > 256 and codes.size >= 4:
         if weights_fit:
             from .route_polish import shorten_route
+            from .route_wide import polish_wider
 
             codes = shorten_route(initial, rows, cols, codes, vertical, horizontal)
+            codes = polish_wider(initial, rows, cols, codes, vertical, horizontal)
         if compare_strategies:
             if min(vertical, horizontal) == 0:
                 # With a free axis, favour routes that make more use of it
@@ -42,6 +44,7 @@ def construct_moves(board, rows, cols, costs, *, compare_strategies=False):
                 alternate = _solve_transposed(initial, rows, cols, vertical, horizontal)
             if weights_fit:
                 alternate = shorten_route(initial, rows, cols, alternate, vertical, horizontal)
+                alternate = polish_wider(initial, rows, cols, alternate, vertical, horizontal)
             if _route_key(alternate, costs) < _route_key(codes, costs):
                 codes = alternate
     return [(code >> 2, code & 3) for code in codes.tolist()]
