@@ -8,6 +8,7 @@ from numba.extending import overload, register_jitable
 
 from .beam import beam_path
 from .compact import allocate_storage, grow_storage, slot_for
+from .native_search import active_native
 from .perimeter import build_perimeter, perimeter_size
 from .search import (DIRECTIONS, NODE_LIMIT, NOT_FOUND, SEED_WEIGHTS, SOLVED, _append_tail, _count,
                      _directional_cost, _estimate_line, _line_detours, _lookup, _new_best, _pdb_slide,
@@ -278,14 +279,40 @@ def search_compiled(board, blank, rows, cols, costs, max_nodes):
     table = _conflict_table_4x4() if rows == cols == 4 else None
     if table is not None and costs[0] + costs[1] != costs[2] + costs[3]:
         walking, ids = _walking_args(board)
-        return _search_jit(state, blank, rows, cols, costs, max_nodes, width, mask, table,
-                           walking, ids)[:3]
+        return _run_weighted((state, blank, rows, cols, costs), max_nodes, (width, mask, table, walking, ids))[:3]
     return _search_jit(state, blank, rows, cols, costs, max_nodes, width, mask, table)[:3]
 
 
 def _walking_args(board):
     index, distances, transitions = walking_table()
     return (distances, transitions), walking_ids(board, index)
+
+
+@njit(cache=True)
+def _perimeter_arrays(perimeter):
+    states = np.empty(len(perimeter), np.uint64)
+    labels = np.empty((len(perimeter), 3), np.int64)
+    for i, (state, label) in enumerate(perimeter.items()):
+        states[i], labels[i] = state, label
+    return states, labels
+
+
+def _run_weighted(args, max_nodes, tables, *, weight=None, cutoff=None, keep_candidate=False, compact=False,
+                  perimeter=None, weighted_args=(), unit_pdb=None, phase_nodes=None):
+    backend = active_native()
+    if backend is not None:
+        result = backend.astar(args, max_nodes, tables, weight=weight, cutoff=cutoff, keep_candidate=keep_candidate,
+                               compact=compact, perimeter=perimeter, weighted_args=weighted_args,
+                               unit_pdb=unit_pdb, phase_nodes=phase_nodes)
+        if result is not None:
+            return result
+    storage = None
+    if compact and 0 < max_nodes <= np.iinfo(np.int32).max:
+        storage = allocate_storage(min(max_nodes, 32_768))
+    if phase_nodes is not None:
+        weighted_args = (*weighted_args, phase_nodes)
+    return _search_jit(*args, max_nodes, *tables, weight, cutoff, keep_candidate, storage,
+                       perimeter, *weighted_args, unit_pdb=unit_pdb)
 
 
 def search_bounded_4x4(board, costs, max_nodes, *, compact=True, use_perimeter=False, use_beam=True,
@@ -319,7 +346,8 @@ def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimete
     seed_limit = min(max_nodes, 15_000)
     seed, cutoff, seed_expanded = [], None, 0
     for weight in SEED_WEIGHTS:
-        _, candidate, visited, _ = _search_jit(*args, seed_limit, *tables, weight, None, True, None, perimeter)
+        _, candidate, visited, _ = _run_weighted(args, seed_limit, tables, weight=weight,
+                                                 keep_candidate=True, perimeter=perimeter)
         seed_expanded += visited
         if candidate:
             key = (sum(costs[d] for _, d in candidate), len(candidate))
@@ -365,16 +393,13 @@ def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimete
 
 def _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, seed, cutoff, seed_expanded,
                   *, unit_pdb=None, phase_nodes=None):
-    memory = None
-    if compact and 0 < max_nodes <= np.iinfo(np.int32).max:
-        memory = allocate_storage(min(max_nodes, 32_768))
     search_cutoff = cutoff
-    if phase_nodes is not None:
-        weighted_args = (*weighted_args, phase_nodes)
-        if cutoff is None:
-            search_cutoff = (maxsize, maxsize)
-    code, moves, expanded, lower_cost = _search_jit(*args, max_nodes, *tables, None, search_cutoff, True, memory,
-                                                   perimeter, *weighted_args, unit_pdb=unit_pdb)
+    if phase_nodes is not None and cutoff is None:
+        search_cutoff = (maxsize, maxsize)
+    code, moves, expanded, lower_cost = _run_weighted(
+        args, max_nodes, tables, cutoff=search_cutoff, keep_candidate=True, compact=compact,
+        perimeter=perimeter, weighted_args=weighted_args, unit_pdb=unit_pdb, phase_nodes=phase_nodes,
+    )
     if cutoff is not None:
         if code == NOT_FOUND:
             return SOLVED, seed, expanded + seed_expanded, cutoff[0]
