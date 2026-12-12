@@ -15,6 +15,7 @@ from pyatnashki.search import NODE_LIMIT, SOLVED
 from pyatnashki.search_numba import _conflict_table_4x4, _pack, _run_weighted, _search_jit, _walking_args
 from pyatnashki.solver import solve_best_effort, solve_optimal
 from pyatnashki.validator import validate_order
+from pyatnashki.weighted_ida import search_weighted_ida
 from pyatnashki.weighted_pdb import prepare_weighted_pdb
 
 
@@ -93,6 +94,26 @@ class NativeSearchTests(TestCase):
         self.assertEqual((expected[0], len(expected[1])), (SOLVED, 52))
         with native_backend(), patch("pyatnashki.ida_pdb._ida", side_effect=AssertionError):
             self.assertEqual(solve_optimal(problem, 500_000), expected)
+
+    def test_native_weighted_ida_matches_root_and_frontier_search(self):
+        problem = Problem(4, 4, [6, 15, 5, 1, 12, 8, 13, 9, 7, 2, 14, 0, 4, 3, 10, 11],
+                          [0, 2, 8, 5], True)
+        limit = 140_000
+        with native_backend():
+            if active_native().run_weighted_ida is None or active_native().run_weighted_forest is None:
+                self.skipTest("Для проверки пересоберите C++-ядра")
+        with native_backend(weighted_ida=True):
+            backend = active_native()
+            with patch.object(backend, "weighted_ida", return_value=None):
+                code, moves, _, bound = solve_best_effort(problem, limit, portfolio=True)
+                self.assertEqual(code, NODE_LIMIT)
+                args = problem.board, tuple(problem.cost), limit, moves, bound
+                expected_root = search_weighted_ida(*args)
+                expected_full = solve_best_effort(problem, limit, weighted_ida=True)
+            with patch("pyatnashki.weighted_ida._contour", side_effect=AssertionError):
+                self.assertEqual(search_weighted_ida(*args), expected_root)
+                with patch("pyatnashki.ida_frontier._forest_contour", side_effect=AssertionError):
+                    self.assertEqual(solve_best_effort(problem, limit, weighted_ida=True), expected_full)
 
     def test_cli_reports_same_solution_at_limit(self):
         with TemporaryDirectory() as directory:

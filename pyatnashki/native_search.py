@@ -4,6 +4,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from sys import maxsize
 from threading import RLock
 
 from .search import cost_bound
@@ -53,6 +54,37 @@ class _Result(ct.Structure):
     ]
 
 
+class _IdaTables(ct.Structure):
+    _fields_ = [
+        ("walking", ct.c_void_p), ("edges", ct.c_void_p),
+        ("weighted", ct.c_void_p), ("weighted_shifts", ct.c_void_p),
+        ("unit", ct.c_void_p * 3),
+        ("unit_shifts", ct.c_void_p), ("reflected_shifts", ct.c_void_p), ("perimeter", ct.c_void_p),
+    ]
+
+
+class _IdaWorkspace(ct.Structure):
+    _fields_ = [
+        *((name, ct.c_void_p) for name in ("keys", "paid", "lengths", "stamps",
+                                         "proof_keys", "proof_previous", "proof_bounds")),
+        ("mask", ct.c_int32), ("proof_mask", ct.c_int32),
+    ]
+
+
+class _IdaPrices(ct.Structure):
+    _fields_ = [("costs", ct.c_int64 * 4), *((name, ct.c_int64) for name in ("a", "b", "divisor", "inverse"))]
+
+
+class _IdaLimit(ct.Structure):
+    _fields_ = [
+        ("bound", ct.c_int64), ("cost_cap", ct.c_int64),
+        ("stamp", ct.c_int32), ("nodes", ct.c_int32), ("check_length", ct.c_int32),
+    ]
+
+
+_MAX_WEIGHTED_COST = (2**63 - 1) // 4
+
+
 def _pointer(array):
     return None if array is None else array.ctypes.data
 
@@ -62,7 +94,7 @@ def _moves(buffer, length):
 
 
 class _NativeSearch:
-    def __init__(self, live_progress=False):
+    def __init__(self, live_progress=False, weighted_ida=False):
         integer, pointer = ct.c_int32, ct.c_void_p
         try:
             library = ct.CDLL(str(LIBRARY_PATH))
@@ -88,12 +120,23 @@ class _NativeSearch:
                 ct.c_uint64, integer, pointer, pointer, pointer, pointer, pointer, pointer, integer, pointer,
             ]
             library.run_ida.restype = _Result
+            self.run_weighted_ida = getattr(library, "run_weighted_ida", None)
+            self.run_weighted_forest = getattr(library, "run_weighted_forest", None)
+            if self.run_weighted_ida is not None and self.run_weighted_forest is not None:
+                descriptors = [ct.POINTER(_IdaTables), ct.POINTER(_IdaWorkspace),
+                               ct.POINTER(_IdaPrices), ct.POINTER(_IdaLimit), pointer]
+                self.run_weighted_ida.argtypes = [ct.c_uint64, ct.c_uint64, integer, integer, integer, *descriptors]
+                self.run_weighted_forest.argtypes = [pointer, integer, *descriptors, integer, ct.POINTER(integer)]
+                self.run_weighted_ida.restype = self.run_weighted_forest.restype = _Result
+            elif weighted_ida:
+                raise NativeSearchError("C++-ядра не поддерживают взвешенный IDA*")
         except (OSError, AttributeError, NativeSearchError) as error:
             raise NativeSearchError(
                 f"не удалось загрузить C++-ядра. Выполните python -m tools.build_native. {error}"
             ) from error
         self.library = library
         self.live_progress = live_progress
+        self.use_weighted_ida = weighted_ida
         self.perimeters = OrderedDict()
         self.lock = RLock()
 
@@ -171,15 +214,79 @@ class _NativeSearch:
             return None
         return result.code, _moves(moves, result.length), result.expanded
 
+    def weighted_ida(self, costs, walking, perimeter, weighted, unit, reflected, workspace, pairs,
+                     depth, *, proofs=None, prefix_limit=0):
+        if not self.use_weighted_ida:
+            return None
+        # Граница учитывает префикс A*, стек IDA* и возможный хвост из таблицы.
+        max_steps = prefix_limit + depth + len(perimeter)
+        if cost_bound(4, 4, max_steps, costs) > _MAX_WEIGHTED_COST:
+            return None
+        return _WeightedIda(self, costs, walking, perimeter, weighted, unit, reflected, workspace,
+                            pairs, depth, proofs)
+
+
+class _WeightedIda:
+    def __init__(self, backend, costs, walking, perimeter, weighted, unit, reflected, workspace, pairs,
+                 depth, proofs):
+        self.backend = backend
+        self.perimeter = perimeter
+        pdb = (None, None, None)
+        unit_shifts = reflected_shifts = None
+        if unit is not None:
+            pdb, groups, shifts = unit
+            _, ref_groups, ref_shifts = reflected
+            unit_shifts = 24 * groups + shifts
+            reflected_shifts = 24 * ref_groups + ref_shifts
+        self.tables = _IdaTables(*map(_pointer, (*walking, *weighted)),
+                                 (ct.c_void_p * 3)(*map(_pointer, pdb)),
+                                 _pointer(unit_shifts), _pointer(reflected_shifts), None)
+        proof_arrays = proofs if proofs is not None else (None, None, None)
+        self.workspace = _IdaWorkspace(*map(_pointer, (*workspace, *proof_arrays)),
+                                       len(workspace[0]) - 1, len(proofs[0]) - 1 if proofs is not None else 0)
+        self.prices = _IdaPrices((ct.c_int64 * 4)(*costs), *pairs)
+        self.arrays = (walking, weighted, pdb, unit_shifts, reflected_shifts, workspace, proofs)
+        # Хвост следует по состояниям таблицы до цели, поэтому достаточно её размера.
+        self.moves = (ct.c_int16 * (depth + len(perimeter)))()
+        self.sort_roots = True
+
+    def _run(self, kernel, root_args, stamp, bound, cost_cap, check_length, nodes, *out):
+        # В вычислении фиксированной цены используется удвоенный бюджет.
+        if not 0 <= bound <= _MAX_WEIGHTED_COST or (
+            (check_length or cost_cap != maxsize) and not 0 <= cost_cap <= _MAX_WEIGHTED_COST
+        ):
+            return None
+        limit = _IdaLimit(bound, cost_cap, stamp, nodes, check_length)
+        with self.backend.lock:
+            self.tables.perimeter = self.backend._perimeter_pointer(self.perimeter)
+            if not self.tables.perimeter:
+                return None
+            result = kernel(*root_args, ct.byref(self.tables), ct.byref(self.workspace),
+                            ct.byref(self.prices), ct.byref(limit), self.moves, *out)
+        return result.code, _moves(self.moves, result.length), result.expanded, result.lower
+
+    def contour(self, start, key, blank, ids, stamp, bound, cost_cap, check_length, nodes):
+        return self._run(self.backend.run_weighted_ida, (int(start), int(key), blank, *ids),
+                         stamp, bound, cost_cap, check_length, nodes)
+
+    def forest(self, roots, stamp, bound, cost_cap, check_length, nodes):
+        winner = ct.c_int32(-1)
+        result = self._run(self.backend.run_weighted_forest, (_pointer(roots), len(roots)),
+                           stamp, bound, cost_cap, check_length, nodes, self.sort_roots, ct.byref(winner))
+        if result is None:
+            return None
+        self.sort_roots = False
+        return (*result, winner.value)
+
 
 def active_native():
     return _active.get()
 
 
 @contextmanager
-def native_backend(enabled=True, *, live_progress=False):
+def native_backend(enabled=True, *, live_progress=False, weighted_ida=False):
     """Активирует C++ для одного запуска, включая обработку каталога."""
-    backend = _NativeSearch(live_progress) if enabled else None
+    backend = _NativeSearch(live_progress, weighted_ida) if enabled else None
     token = _active.set(backend)
     try:
         yield

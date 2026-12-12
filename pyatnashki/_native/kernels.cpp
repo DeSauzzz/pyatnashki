@@ -683,3 +683,5 @@ extern "C" Result run_ida(State start, int blank, const int *keys, const std::ui
         return {0, FALLBACK, 0, 0};
     }
 }
+
+#include "weighted_ida.hpp"
