@@ -46,12 +46,14 @@ def read_table(path, size):
     try:
         with path.open("rb") as stream:
             checksum = stream.read(4)
-            table = np.empty(size, np.uint8)
-            if len(checksum) != 4 or stream.readinto(table) != size or stream.read(1):
+            if len(checksum) != 4 or os.fstat(stream.fileno()).st_size != size + 4:
                 return None
+            # Процессы поиска делят страницы файла. Локальная запись
+            # сохранила бы частную копию страницы, не меняя кэш.
+            table = np.memmap(stream, dtype=np.uint8, mode="c", offset=4, shape=(size,))
             if crc32(table) == int.from_bytes(checksum, "little"):
                 return table
-    except OSError:
+    except (OSError, ValueError):
         pass
     return None
 

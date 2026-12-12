@@ -35,3 +35,4 @@ class TestResult:
     time: str = ""
     detail: str = ""
     text: str = field(default="", repr=False)   # содержимое файла результата
+    upper_f: Optional[int] = None

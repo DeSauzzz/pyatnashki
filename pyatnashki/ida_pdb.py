@@ -6,7 +6,8 @@ from numba import njit
 
 from . import pdb78
 from .config import DEFAULT_PDB
-from .pdb_cache import cache_path, read_table, write_table
+from .native_search import active_native
+from .pdb_cache import PDBCacheError, cache_path, read_table, write_table
 from .search import NODE_LIMIT, NOT_FOUND, SOLVED
 from .search_numba import search_compiled
 
@@ -19,6 +20,7 @@ PROJECTION_SIZE = 2 * CHANNEL_SIZE
 # Максимальное расстояние до цели на разрешимом поле 4 × 4.
 MAX_DEPTH = 80
 ASTAR_PROBE_STATES = 8_192
+_TRANSPOSITION_MIN_BUDGET = 131_072
 GOAL = np.uint64(0x0FEDCBA987654321)
 NO_SHAPE_OFFSETS = np.empty((0, 0), dtype=np.int32)
 
@@ -104,16 +106,45 @@ def _build_tables(neighbors):
 
 
 @lru_cache(maxsize=1)
-def _prepare():
-    neighbors = _neighbors()
-    path = cache_path()
+def _load_663(path):
     entries = read_table(path, sum(TABLE_SIZES))
     if entries is None:
-        entries = _build_tables(neighbors)
-        write_table(path, entries)
+        raise PDBCacheError(path)
+    return _prepare_663(entries, _neighbors())
+
+
+def _prepare_663(entries, neighbors):
     tables = tuple(np.split(entries, np.cumsum(TABLE_SIZES)[:-1]))
     groups, shifts = _pattern_mapping(PATTERNS)
     return tables, neighbors, groups, shifts
+
+
+@lru_cache(maxsize=1)
+def _prepare():
+    path = cache_path()
+    try:
+        return _load_663(path)
+    except PDBCacheError:
+        neighbors = _neighbors()
+        entries = _build_tables(neighbors)
+        write_table(path, entries)
+        return _prepare_663(entries, neighbors)
+
+
+def cached_unit_pdb():
+    """Возвращает готовую PDB 6–6–3 без запуска её построения."""
+    try:
+        prepared = _prepare() if _prepare.cache_info().currsize else _load_663(cache_path())
+    except PDBCacheError:
+        return None
+    tables, _, groups, shifts = prepared
+    return tables, groups[0], shifts[0]
+
+
+@lru_cache(maxsize=1)
+def reflected_unit_mapping():
+    groups, shifts = _pattern_mapping(PATTERNS)
+    return groups[1], shifts[1]
 
 
 def _pattern_mapping(patterns):
@@ -165,14 +196,27 @@ def _project_move(state, blank, dest, keys, new_keys, tables, offsets, groups, s
     return successor, tile, max(new_keys[CHANNEL_SIZE - 1], new_keys[PROJECTION_SIZE - 1])
 
 
+@njit(inline="always")
+def _transposition_slot(state, previous, mask):
+    key = state ^ (state >> 32) ^ np.uint64(previous)
+    key *= np.uint64(0xbf58476d1ce4e5b9)
+    return np.int64((key ^ (key >> 31)) & np.uint64(mask))
+
+
 @njit(cache=True)
-def _ida(start, start_blank, start_keys, tables, offsets, neighbors, groups, shifts, max_nodes):
+def _ida(start, start_blank, start_keys, tables, offsets, neighbors, groups, shifts, max_nodes, cache=None):
     states = np.empty(MAX_DEPTH + 1, dtype=np.uint64)
     keys = np.empty((MAX_DEPTH + 1, len(start_keys)), dtype=np.int32)
     blanks = np.empty(MAX_DEPTH + 1, dtype=np.int8)
     next_direction = np.empty(MAX_DEPTH + 1, dtype=np.int8)
     directions = np.empty(MAX_DEPTH, dtype=np.int8)
     tiles = np.empty(MAX_DEPTH, dtype=np.int8)
+    if cache is not None:
+        bits, min_remaining = cache
+        mask = (1 << bits) - 1
+        cached_states = np.zeros(mask + 1, dtype=np.uint64)
+        cached_bounds = np.zeros(mask + 1, dtype=np.uint16)
+        frame_slots = np.empty(MAX_DEPTH + 1, dtype=np.int32)
 
     bound = _estimate(start_keys)
     # Чётность длины определяется цветами начальной и конечной пустых клеток.
@@ -191,6 +235,17 @@ def _ida(start, start_blank, start_keys, tables, offsets, neighbors, groups, shi
         while depth >= 0:
             direction = next_direction[depth]
             if direction == 4 or depth == bound:
+                if cache is not None and depth:
+                    slot = frame_slots[depth]
+                    if slot >= 0:
+                        # Сохраняем только исчерпанные ветви. Четыре младших
+                        # бита задают запрещённый обратный ход через позицию пустой клетки.
+                        previous = blanks[depth - 1]
+                        label = ((bound - depth) << 4) | previous
+                        old = cached_bounds[slot]
+                        if cached_states[slot] != states[depth] or (old & 15) != previous or old < label:
+                            cached_states[slot] = states[depth]
+                            cached_bounds[slot] = label
                 depth -= 1
                 continue
             next_direction[depth] += 1
@@ -209,6 +264,15 @@ def _ida(start, start_blank, start_keys, tables, offsets, neighbors, groups, shi
             tiles[depth], directions[depth] = tile, direction
             if successor == GOAL:
                 return SOLVED, tiles[:depth + 1], directions[:depth + 1], expanded
+            if cache is not None:
+                remaining = bound - depth - 1
+                slot = -1
+                if remaining >= min_remaining:
+                    slot = _transposition_slot(successor, blank, mask)
+                    known = cached_bounds[slot]
+                    if (known >> 4) >= remaining and (known & 15) == blank and cached_states[slot] == successor:
+                        continue
+                frame_slots[depth + 1] = slot
             if expanded >= max_nodes:
                 return NODE_LIMIT, tiles[:0], directions[:0], expanded
             expanded += 1
@@ -245,8 +309,16 @@ def _prepare_search(board, pdb):
 
 def search_ida(board, blank, max_nodes, *, pdb=DEFAULT_PDB):
     state, keys, tables, offsets, neighbors, groups, shifts = _prepare_search(board, pdb)
+    backend = active_native()
+    if backend is not None and pdb != "7-8":
+        result = backend.ida(state, blank, keys, tables, groups, shifts, max_nodes)
+        if result is not None:
+            return result
+    cache = None
+    if max_nodes >= _TRANSPOSITION_MIN_BUDGET:
+        cache = (14, 4) if pdb == "7-8" else (17, 6)
     code, tiles, directions, expanded = _ida(
-        state, blank, keys, tables, offsets, neighbors, groups, shifts, max_nodes
+        state, blank, keys, tables, offsets, neighbors, groups, shifts, max_nodes, cache
     )
     return code, list(zip(tiles.tolist(), directions.tolist())), expanded
 

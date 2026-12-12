@@ -12,33 +12,53 @@ MAX_PREFIXES = (MAX_FRONTIER - 2) // 2
 BATCH_SIZE = 8
 
 
-@njit(cache=True, nogil=True)
-def _scan(state, blank, previous, start_keys, tables, offsets, neighbors, groups, shifts, bound, budget):
-    states = np.empty(MAX_DEPTH + 1, np.uint64)
-    keys = np.empty((MAX_DEPTH + 1, len(start_keys)), np.int32)
-    blanks = np.empty(MAX_DEPTH + 1, np.int8)
-    next_direction = np.empty(MAX_DEPTH + 1, np.int8)
-    moves = np.empty((MAX_DEPTH, 2), np.int8)
-    if state == GOAL:
-        return SOLVED, moves[:0], 0
-    if budget <= 0:
-        return NODE_LIMIT, moves[:0], 0
-    depth, expanded = 0, 1
-    states[0], blanks[0], next_direction[0] = state, blank, 0
-    keys[0] = start_keys
+UNVISITED = -2
+EXHAUSTED = -1
+
+
+def _stacks(size, key_count):
+    shape = size, MAX_DEPTH + 1
+    return (
+        np.empty(shape, np.uint64),
+        np.empty((*shape, key_count), np.int32),
+        np.empty(shape, np.int8),
+        np.empty(shape, np.int8),
+        np.empty((size, MAX_DEPTH, 2), np.int8),
+        np.empty(size, np.int8),
+    )
+
+
+@njit(cache=True)
+def _scan(i, states, keys, blanks, previous, tables, offsets, neighbors, groups, shifts, bound, budget, stacks):
+    state_stack, key_stack, blank_stack, direction_stack, move_stack, depths = stacks
+    path_states = state_stack[i]
+    path_keys = key_stack[i]
+    path_blanks = blank_stack[i]
+    directions = direction_stack[i]
+    moves = move_stack[i]
+    depth = depths[i]
+    expanded = 0
+    if depth == UNVISITED:
+        if states[i] == GOAL:
+            return SOLVED, moves[:0], 0
+        if budget <= 0:
+            return NODE_LIMIT, moves[:0], 0
+        depth, expanded = 0, 1
+        path_states[0], path_blanks[0], directions[0] = states[i], blanks[i], 0
+        path_keys[0] = keys[i]
     while depth >= 0:
-        direction = next_direction[depth]
+        direction = directions[depth]
         if direction == 4 or depth == bound:
             depth -= 1
             continue
-        next_direction[depth] += 1
-        blank = blanks[depth]
+        directions[depth] += 1
+        blank = path_blanks[depth]
         dest = neighbors[blank, direction]
-        back = blanks[depth - 1] if depth else previous
+        back = path_blanks[depth - 1] if depth else previous[i]
         if dest < 0 or dest == back:
             continue
         successor, tile, h = _project_move(
-            states[depth], blank, dest, keys[depth], keys[depth + 1],
+            path_states[depth], blank, dest, path_keys[depth], path_keys[depth + 1],
             tables, offsets, groups, shifts, bound - depth - 1,
         )
         if depth + 1 + h > bound:
@@ -47,10 +67,14 @@ def _scan(state, blank, previous, start_keys, tables, offsets, neighbors, groups
         if successor == GOAL:
             return SOLVED, moves[:depth + 1], expanded
         if expanded >= budget:
+            # Этот переход ещё не раскрыт. При возобновлении проверим его первым.
+            directions[depth] = direction
+            depths[i] = depth
             return NODE_LIMIT, moves[:0], expanded
         expanded += 1
         depth += 1
-        states[depth], blanks[depth], next_direction[depth] = successor, dest, 0
+        path_states[depth], path_blanks[depth], directions[depth] = successor, dest, 0
+    depths[i] = EXHAUSTED
     return NOT_FOUND, moves[:0], expanded
 
 
@@ -98,7 +122,7 @@ def _frontier(start, blank, start_keys, tables, offsets, neighbors, groups, shif
 
 @njit(cache=True, parallel=True)
 def _scan_batch(active, states, keys, blanks, previous, tables, offsets, neighbors,
-                groups, shifts, bound, budget, workers):
+                groups, shifts, bound, budget, workers, stacks):
     codes = np.full(workers, NOT_FOUND, np.int8)
     sums = np.zeros(workers, np.int64)
     indices = np.full(workers, -1, np.int64)
@@ -110,8 +134,8 @@ def _scan_batch(active, states, keys, blanks, previous, tables, offsets, neighbo
         for j in range(worker, len(active), workers):
             i = active[j]
             code, path, count = _scan(
-                states[i], blanks[i], previous[i], keys[i], tables, offsets,
-                neighbors, groups, shifts, bound - SPLIT, quota - expanded,
+                i, states, keys, blanks, previous, tables, offsets, neighbors, groups, shifts,
+                bound - SPLIT, quota - expanded, stacks,
             )
             expanded += count
             if code == SOLVED:
@@ -123,6 +147,24 @@ def _scan_batch(active, states, keys, blanks, previous, tables, offsets, neighbo
                 break
         sums[worker] = expanded
     return codes, sums, indices, lengths, moves
+
+
+@njit(cache=True)
+def _finish_threshold(active, states, keys, blanks, previous, tables, offsets, neighbors,
+                      groups, shifts, bound, budget, stacks):
+    expanded = 0
+    for i in active:
+        if stacks[-1][i] == EXHAUSTED:
+            continue
+        code, path, count = _scan(
+            i, states, keys, blanks, previous, tables, offsets, neighbors, groups, shifts,
+            bound - SPLIT, budget - expanded, stacks,
+        )
+        expanded += count
+        if code != NOT_FOUND:
+            return code, i, path, expanded
+    return NOT_FOUND, -1, stacks[-2][0, :0], expanded
+
 
 
 def search_parallel(board, blank, max_nodes, workers, *, pdb=DEFAULT_PDB):
@@ -141,6 +183,7 @@ def _solve_parallel(board, blank, max_nodes, workers, pdb):
     )
     if not len(states):
         return search_ida(board, blank, max_nodes, pdb=pdb)
+    stacks = _stacks(len(states), keys.shape[1])
     parity = (blank // 4 + blank % 4) & 1
     bound = int(inner[0])
     bound += (bound ^ parity) & 1
@@ -155,12 +198,13 @@ def _solve_parallel(board, blank, max_nodes, workers, pdb):
         active = np.flatnonzero(estimates <= bound)
         if not len(active):
             continue
+        stacks[-1].fill(UNVISITED)
         # Следующий пакет запускается после завершения текущего.
         for offset in range(0, len(active), batch_size):
             batch = active[offset:offset + batch_size]
             codes, counts, indices, lengths, tails = _scan_batch(
                 batch, states, keys, blanks, previous, tables, offsets, neighbors, groups, shifts,
-                bound, max_nodes - expanded, min(workers, len(batch))
+                bound, max_nodes - expanded, min(workers, len(batch)), stacks
             )
             expanded += int(counts.sum())
             found = np.flatnonzero(codes == SOLVED)
@@ -169,13 +213,16 @@ def _solve_parallel(board, blank, max_nodes, workers, pdb):
                 moves = prefixes[indices[k]].tolist() + tails[k, :lengths[k]].tolist()
                 return SOLVED, [tuple(row) for row in moves], expanded
             if NODE_LIMIT in codes:
-                # Порог мог завершиться с неравномерным расходом квот.
-                code, tail, extra = _scan(
-                    state, blank, -1, start_keys, tables, offsets, neighbors,
-                    groups, shifts, bound, max_nodes - expanded,
+                # Перераспределяем оставшуюся квоту, продолжая незавершённые поддеревья.
+                code, i, path, extra = _finish_threshold(
+                    active[offset:], states, keys, blanks, previous, tables, offsets, neighbors, groups, shifts,
+                    bound, max_nodes - expanded, stacks,
                 )
                 expanded += extra
-                if code != NOT_FOUND:
-                    return code, [tuple(row) for row in tail.tolist()], expanded
+                if code == SOLVED:
+                    moves = prefixes[i].tolist() + path.tolist()
+                    return SOLVED, [tuple(row) for row in moves], expanded
+                if code == NODE_LIMIT:
+                    return NODE_LIMIT, [], expanded
                 break
     return NOT_FOUND, [], expanded
