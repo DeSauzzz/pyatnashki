@@ -6,6 +6,7 @@ import numpy as np
 from numba import njit
 
 from .ida_pdb import GOAL, _neighbors, cached_unit_pdb, reflected_unit_mapping
+from .native_search import active_native
 from .perimeter import build_perimeter, perimeter_size
 from .search import (NODE_LIMIT, NOT_FOUND, SOLVED, _WALK_INDEX_BITS, _append_tail, _directional_cost, _fixed_cost_steps,
                      _pdb_slide, _pdb_start_cost, _slide, _tile_at, _unit_pdb_distance, _unit_pdb_key)
@@ -261,13 +262,27 @@ def _best_route(costs, first, second):
 
 def _search_limits(start, blank, ids, costs, tables, pairs, budget, moves, cost, lower_cost, proofs=None,
                    progress=None):
+    backend = active_native()
+    native = None
+    if backend is not None:
+        walking, _, perimeter, weighted, start_key, unit, reflected, *workspace = tables
+        native = backend.weighted_ida(costs, walking, perimeter, weighted, unit, reflected, workspace,
+                                      pairs, _MAX_DEPTH, proofs=proofs)
+
+    def contour(stamp, bound, cost_cap, check_length, remaining):
+        if native is not None:
+            result = native.contour(start, start_key, blank, ids, stamp, bound, cost_cap, check_length, remaining)
+            if result is not None:
+                return result
+        args = (start, blank, ids, costs, *tables, stamp, pairs, bound, cost_cap, check_length, remaining)
+        return _contour(*args) if check_length else _contour(*args, proofs)
+
     total, stamp = 0, 1
     limit = lower_cost
     # После исчерпания контура его наименьшая превышенная оценка
     # служит нижней границей для следующего контура.
     while limit < cost:
-        code, path, expanded, value = _contour(start, blank, ids, costs, *tables, stamp, pairs, limit, cost,
-                                               False, budget - total, proofs)
+        code, path, expanded, value = contour(stamp, limit, cost, False, budget - total)
         total += expanded
         stamp += 1
         if code == NODE_LIMIT:
@@ -284,8 +299,7 @@ def _search_limits(start, blank, ids, costs, tables, pairs, budget, moves, cost,
     # При фиксированной стоимости IDA* перебирает границы числа ходов.
     limit = 0
     while limit < len(moves):
-        code, path, expanded, value = _contour(start, blank, ids, costs, *tables, stamp, pairs, limit, cost,
-                                               True, budget - total)
+        code, path, expanded, value = contour(stamp, limit, cost, True, budget - total)
         total += expanded
         stamp += 1
         if code == NODE_LIMIT:
