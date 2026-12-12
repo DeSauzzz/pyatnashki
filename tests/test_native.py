@@ -5,12 +5,17 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
+import numpy as np
+
 from pyatnashki.cli import main
 from pyatnashki.model import Problem
 from pyatnashki.native_search import LIBRARY_PATH, active_native, native_backend
+from pyatnashki.perimeter import build_perimeter
 from pyatnashki.search import NODE_LIMIT, SOLVED
-from pyatnashki.search_numba import _search_jit
+from pyatnashki.search_numba import _conflict_table_4x4, _pack, _run_weighted, _search_jit, _walking_args
 from pyatnashki.solver import solve_best_effort, solve_optimal
+from pyatnashki.validator import validate_order
+from pyatnashki.weighted_pdb import prepare_weighted_pdb
 
 
 WEIGHTED = """DATA
@@ -38,6 +43,35 @@ class NativeLoaderTests(TestCase):
 
 @skipUnless(LIBRARY_PATH.is_file(), "Для проверки сначала соберите C++-ядра")
 class NativeSearchTests(TestCase):
+    def test_native_astar_publishes_a_verified_route_before_it_returns(self):
+        problem = Problem(4, 4, [13, 1, 0, 15, 2, 3, 8, 6, 9, 7, 10, 4, 14, 5, 12, 11],
+                          [3, 0, 13, 0], True)
+        costs = tuple(problem.cost)
+        args = (_pack(problem.board, 4), problem.board.index(0), 4, 4, costs)
+        walking, ids = _walking_args(problem.board)
+        tables = (4, np.uint64(15), _conflict_table_4x4(), walking, ids)
+        options = dict(perimeter=build_perimeter(costs, 11_250), keep_candidate=True, compact=True,
+                       weighted_args=prepare_weighted_pdb(problem.board, costs))
+        observed = []
+
+        def stop(moves, expanded, lower_cost):
+            score = validate_order(problem, moves)
+            self.assertEqual((score.code, score.P), (0, problem.tiles))
+            self.assertLessEqual(lower_cost, score.cost)
+            observed.append((score.F, expanded))
+            raise InterruptedError("поиск остановлен после контрольной точки")
+
+        with native_backend():
+            if active_native().run_astar_with_progress is None:
+                self.skipTest("Для проверки пересоберите C++-ядра")
+        with native_backend(live_progress=True):
+            result = _run_weighted(args, 78_750, tables, **options)
+            with self.assertRaisesRegex(InterruptedError, "контрольной точки"):
+                _run_weighted(args, 78_750, tables, progress=stop, **options)
+        self.assertEqual(len(observed), 1)
+        self.assertEqual(observed[0][0], validate_order(problem, result[1]).F)
+        self.assertLess(observed[0][1], result[2])
+
     def test_weighted_astar_matches_numba_at_limit_and_when_proven(self):
         problem = Problem(4, 4, [13, 7, 6, 0, 9, 14, 11, 10, 2, 4, 3, 5, 15, 8, 12, 1],
                           [8, 0, 0, 6], True)

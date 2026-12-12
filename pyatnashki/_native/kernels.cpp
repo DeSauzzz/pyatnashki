@@ -15,6 +15,7 @@
 using State = std::uint64_t;
 using Cost = std::int64_t;
 using Move = std::int16_t;
+using Progress = std::int32_t (*)(const Move *, std::int32_t, std::int32_t, Cost);
 using Rank = std::pair<Cost, std::int64_t>;
 constexpr State GOAL = 0x0FEDCBA987654321;
 constexpr int SOLVED = 0, LIMIT = 1, NOT_FOUND = 2;
@@ -245,7 +246,7 @@ template <bool Weighted, bool Unit> struct Entry {
 };
 
 template <class Store, bool Weighted, bool Unit>
-Result astar(State start, const Options &opts, const Tables &t, Move *output, int capacity) {
+Result astar(State start, const Options &opts, const Tables &t, Move *output, int capacity, Progress progress) {
     const auto &costs = opts.costs;
     const auto *perim = static_cast<const Flat *>(t.perimeter);
     const std::array<Cost, 2> pair = {costs[0] + costs[1], costs[2] + costs[3]};
@@ -332,6 +333,14 @@ Result astar(State start, const Options &opts, const Tables &t, Move *output, in
     Rank cutoff = {opts.cutoff_cost, opts.cutoff_steps};
     bool has_cutoff = opts.cutoff_cost >= 0;
     std::vector<Move> saved_moves;
+    Rank reported = has_cutoff ? cutoff : Rank(INT64_MAX, INT64_MAX);
+    auto publish = [&](const std::vector<Move> &moves, Rank rank) {
+        if (!progress || rank >= reported) {
+            return false;
+        }
+        reported = rank;
+        return progress(moves.data(), moves.size(), expanded, std::min(initial_lower, rank.first)) != 0;
+    };
     auto at_limit = [&](Cost lb) {
         if (opts.phase) {
             return finish(LIMIT, weight == 1 ? lb : initial_lower, saved_moves);
@@ -498,6 +507,9 @@ Result astar(State start, const Options &opts, const Tables &t, Move *output, in
                     }
                     cutoff = {saved_cost, saved_moves.size()};
                     has_cutoff = true;
+                    if (publish(saved_moves, cutoff)) {
+                        return {0, FALLBACK, expanded, 0};
+                    }
                     switch_at = std::min(switch_at, expanded);
                     continue;
                 }
@@ -507,6 +519,16 @@ Result astar(State start, const Options &opts, const Tables &t, Move *output, in
                     saved_blank = dest;
                     saved_cost = estimated;
                     saved_steps = estimated_steps;
+                    if (progress && Rank(saved_cost, saved_steps) < reported) {
+                        auto found = route(best, saved_goal, saved_blank, perim);
+                        Cost actual = 0;
+                        for (auto move : found) {
+                            actual += costs[move & 3];
+                        }
+                        if (publish(found, {actual, found.size()})) {
+                            return {0, FALLBACK, expanded, 0};
+                        }
+                    }
                 }
             }
             if (weight > 1) {
@@ -525,26 +547,31 @@ Result astar(State start, const Options &opts, const Tables &t, Move *output, in
     return finish(NOT_FOUND, 0, {});
 }
 template <class Store>
-Result dispatch(State start, const Options &opts, const Tables &t, Move *out, int capacity) {
+Result dispatch(State start, const Options &opts, const Tables &t, Move *out, int capacity, Progress progress) {
     if (t.pdb0) {
-        return astar<Store, true, true>(start, opts, t, out, capacity);
+        return astar<Store, true, true>(start, opts, t, out, capacity, progress);
     }
     if (t.weighted) {
-        return astar<Store, true, false>(start, opts, t, out, capacity);
+        return astar<Store, true, false>(start, opts, t, out, capacity, progress);
     }
-    return astar<Store, false, false>(start, opts, t, out, capacity);
+    return astar<Store, false, false>(start, opts, t, out, capacity, progress);
+}
+
+extern "C" Result run_astar_with_progress(State start, const Options *opts, const Tables *t, Move *out,
+                                          std::int32_t capacity, Progress progress) noexcept {
+    try {
+        if (opts->storage) {
+            return dispatch<Flat>(start, *opts, *t, out, capacity, progress);
+        }
+        return dispatch<Map>(start, *opts, *t, out, capacity, progress);
+    } catch (const std::exception &) {
+        return {0, FALLBACK, 0, 0};
+    }
 }
 
 extern "C" Result run_astar(State start, const Options *opts, const Tables *t, Move *out,
                             std::int32_t capacity) noexcept {
-    try {
-        if (opts->storage) {
-            return dispatch<Flat>(start, *opts, *t, out, capacity);
-        }
-        return dispatch<Map>(start, *opts, *t, out, capacity);
-    } catch (const std::exception &) {
-        return {0, FALLBACK, 0, 0};
-    }
+    return run_astar_with_progress(start, opts, t, out, capacity, nullptr);
 }
 
 constexpr int MAX_DEPTH = 80;

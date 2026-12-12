@@ -392,12 +392,12 @@ def _perimeter_arrays(perimeter):
 
 def _run_weighted(args, max_nodes, tables, *, weight=None, cutoff=None, keep_candidate=False, compact=False,
                   perimeter=None, weighted_args=(), unit_pdb=None, phase_nodes=None, reflected_pdb=None,
-                  fixed_pairs=None, frontier=None):
+                  fixed_pairs=None, frontier=None, progress=None):
     backend = active_native()
     if backend is not None and reflected_pdb is None and fixed_pairs is None:
         result = backend.astar(args, max_nodes, tables, weight=weight, cutoff=cutoff, keep_candidate=keep_candidate,
                                compact=compact, perimeter=perimeter, weighted_args=weighted_args,
-                               unit_pdb=unit_pdb, phase_nodes=phase_nodes)
+                               unit_pdb=unit_pdb, phase_nodes=phase_nodes, progress=progress)
         if result is not None:
             return result
     storage = None
@@ -476,7 +476,7 @@ def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimete
     if incumbent_rank is not None and incumbent_rank[0] <= maxsize and (cutoff is None or incumbent_rank < cutoff):
         # Дополнительный точный проход использует уже проверенную верхнюю границу.
         exact = _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, incumbent,
-                              incumbent_rank, prepared_expanded, unit_pdb=unit_pdb)
+                              incumbent_rank, prepared_expanded, unit_pdb=unit_pdb, progress=progress)
         if exact[0] == SOLVED:
             yield exact
             return
@@ -517,7 +517,7 @@ def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimete
             del frontier
             prepared_expanded = exact[2]
         exact = _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, seed, cutoff,
-                              prepared_expanded, unit_pdb=unit_pdb)
+                              prepared_expanded, unit_pdb=unit_pdb, progress=progress)
         if exact[0] == SOLVED:
             yield exact
             return
@@ -527,25 +527,30 @@ def search_bounded_passes(board, costs, max_nodes, *, compact=True, use_perimete
         # сохраняем результат прежнего поиска с его полным лимитом.
         prepared_expanded = exact[2]
     result = _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, seed, cutoff,
-                           prepared_expanded)
+                           prepared_expanded, progress=progress)
     yield result
     if (result[0] == NODE_LIMIT and weighted_args and perimeter is not None and seed_expanded
             and min(costs[0] + costs[1], costs[2] + costs[3]) > 0):
         phase_nodes = min(6_000, max(1, max_nodes // 15))
         yield _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args,
-                            seed, cutoff, prepared_expanded, phase_nodes=phase_nodes)
+                            seed, cutoff, prepared_expanded, phase_nodes=phase_nodes, progress=progress)
 
 
 def _bounded_pass(args, max_nodes, tables, compact, perimeter, weighted_args, seed, cutoff, seed_expanded,
-                  *, unit_pdb=None, phase_nodes=None, reflected_pdb=None, fixed_pairs=None, frontier=None):
+                  *, unit_pdb=None, phase_nodes=None, reflected_pdb=None, fixed_pairs=None, frontier=None,
+                  progress=None):
     search_cutoff = cutoff
     if phase_nodes is not None and cutoff is None:
         search_cutoff = (maxsize, maxsize)
+
+    def checkpoint(moves, expanded, lower_cost):
+        progress(moves, expanded + seed_expanded, lower_cost)
+
     code, moves, expanded, lower_cost = _run_weighted(
         args, max_nodes, tables, cutoff=search_cutoff, keep_candidate=True, compact=compact,
         perimeter=perimeter, weighted_args=weighted_args, unit_pdb=unit_pdb, phase_nodes=phase_nodes,
         reflected_pdb=reflected_pdb, fixed_pairs=fixed_pairs,
-        frontier=frontier,
+        frontier=frontier, progress=checkpoint if progress is not None else None,
     )
     if cutoff is not None:
         if code == NOT_FOUND:

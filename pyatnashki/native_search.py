@@ -13,6 +13,7 @@ _ABI_VERSION = 1
 # В C++ число ходов и позиции в хранилище представлены знаковыми int32.
 _MAX_NODES = 1 << 28
 _MOVES = ct.c_int16 * 512
+_PROGRESS = ct.CFUNCTYPE(ct.c_int32, ct.POINTER(ct.c_int16), ct.c_int32, ct.c_int32, ct.c_int64)
 _active = ContextVar("native_search", default=None)
 
 
@@ -61,7 +62,7 @@ def _moves(buffer, length):
 
 
 class _NativeSearch:
-    def __init__(self):
+    def __init__(self, live_progress=False):
         integer, pointer = ct.c_int32, ct.c_void_p
         try:
             library = ct.CDLL(str(LIBRARY_PATH))
@@ -77,6 +78,12 @@ class _NativeSearch:
                 ct.c_uint64, ct.POINTER(_Options), ct.POINTER(_Tables), pointer, integer,
             ]
             library.run_astar.restype = _Result
+            self.run_astar_with_progress = getattr(library, "run_astar_with_progress", None)
+            if self.run_astar_with_progress is not None:
+                self.run_astar_with_progress.argtypes = [*library.run_astar.argtypes, _PROGRESS]
+                self.run_astar_with_progress.restype = _Result
+            elif live_progress:
+                raise NativeSearchError("C++-ядра не поддерживают контрольные точки внутри A*")
             library.run_ida.argtypes = [
                 ct.c_uint64, integer, pointer, pointer, pointer, pointer, pointer, pointer, integer, pointer,
             ]
@@ -86,6 +93,7 @@ class _NativeSearch:
                 f"не удалось загрузить C++-ядра. Выполните python -m tools.build_native. {error}"
             ) from error
         self.library = library
+        self.live_progress = live_progress
         self.perimeters = OrderedDict()
         self.lock = RLock()
 
@@ -112,7 +120,7 @@ class _NativeSearch:
             self.perimeters.clear()
 
     def astar(self, args, max_nodes, tables, *, weight, cutoff, keep_candidate, compact, perimeter,
-              weighted_args, unit_pdb, phase_nodes):
+              weighted_args, unit_pdb, phase_nodes, progress=None):
         state, blank, _, _, costs = args
         max_weight = 3 if phase_nodes else weight or 1
         if not 0 < max_nodes <= _MAX_NODES or cost_bound(4, 4, max_nodes, costs) > (2**63 - 1) // max_weight:
@@ -125,12 +133,30 @@ class _NativeSearch:
                            blank, max_nodes, *ids, weight or 1, keep_candidate, phase_nodes or 0, compact)
         moves = _MOVES()
         arrays = (conflicts, walking, edges, weighted, weighted_shifts, *pdb, groups, shifts)
+        error = None
+
+        def publish(buffer, length, expanded, lower):
+            nonlocal error
+            try:
+                progress(_moves(buffer, length), expanded, lower)
+            except BaseException as failure:
+                # ctypes не возвращает исключения из обратных вызовов.
+                error = failure
+                return 1
+            return 0
+
         with self.lock:
             address = None if perimeter is None else self._perimeter_pointer(perimeter)
             if perimeter is not None and not address:
                 return None
             table_pointers = _Tables(*map(_pointer, arrays), address)
-            result = self.library.run_astar(int(state), ct.byref(options), ct.byref(table_pointers), moves, len(moves))
+            arguments = int(state), ct.byref(options), ct.byref(table_pointers), moves, len(moves)
+            if progress is not None and self.live_progress:
+                result = self.run_astar_with_progress(*arguments, _PROGRESS(publish))
+            else:
+                result = self.library.run_astar(*arguments)
+        if error is not None:
+            raise error
         if result.code < 0:
             return None
         return result.code, _moves(moves, result.length), result.expanded, result.lower
@@ -151,9 +177,9 @@ def active_native():
 
 
 @contextmanager
-def native_backend(enabled=True):
+def native_backend(enabled=True, *, live_progress=False):
     """Активирует C++ для одного запуска, включая обработку каталога."""
-    backend = _NativeSearch() if enabled else None
+    backend = _NativeSearch(live_progress) if enabled else None
     token = _active.set(backend)
     try:
         yield

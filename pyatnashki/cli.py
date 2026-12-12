@@ -52,6 +52,8 @@ def main(argv=None, *, deadline=None):
                     help="переиспользовать точные обратные таблицы для больших серий полей 3 × 3")
     ap.add_argument("--native", action="store_true",
                     help="использовать C++ для взвешенного A* и последовательного IDA* 6–6–3 на поле 4 × 4")
+    ap.add_argument("--native-progress", action="store_true",
+                    help="с --native сохранять улучшенные маршруты внутри прохода C++ A*")
     ap.add_argument("--file-workers", type=int, default=1,
                     help="число процессов для решения разных входных файлов")
     ap.add_argument("--ida-workers", type=int, default=1,
@@ -72,6 +74,8 @@ def main(argv=None, *, deadline=None):
         ap.error("при обработке каталога --incumbent должен указывать на каталог")
     if args.file_workers < 1:
         ap.error("--file-workers должен быть положительным числом")
+    if args.native_progress and not args.native:
+        ap.error("--native-progress требует --native")
     if args.ida_workers < 1:
         ap.error("--ida-workers должен быть положительным числом")
     if args.ida_workers > 1:
@@ -92,7 +96,7 @@ def main(argv=None, *, deadline=None):
     if args.time_limit is not None and deadline is None:
         deadline = started + args.time_limit
     try:
-        with native_backend(args.native and args.file_workers == 1):
+        with native_backend(args.native and args.file_workers == 1, live_progress=args.native_progress):
             _run(args, deadline)
     except (PDBCacheError, NativeSearchError) as error:
         ap.exit(2, f"{ap.prog}: {error}\n")
@@ -105,7 +109,8 @@ def _run(args, deadline):
                    refine_segments=args.refine_segments, parberry=args.parberry, incumbent=args.incumbent,
                    batch_3x3=args.batch_3x3, weighted_ida=args.weighted_ida)
     if not run_batch(files, args.outdir or default_out, args.max_nodes, options, deadline,
-                     workers=args.file_workers, native=args.native, prioritize_nodes=args.prioritize_nodes):
+                     workers=args.file_workers, native=args.native, prioritize_nodes=args.prioritize_nodes,
+                     native_progress=args.native_progress):
         if args.file_workers > 1 and deadline is not None:
             print("Достигнут общий лимит времени. Записанные результаты сохранены.", file=sys.stderr)
         raise SystemExit(124)
