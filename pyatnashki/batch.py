@@ -52,7 +52,7 @@ def _serial_attempts(take, options, save):
 
 
 def run_batch(files, outdir, max_nodes, options, deadline=None, *, workers=1, native=False,
-              prioritize_nodes=None):
+              prioritize_nodes=None, native_progress=False):
     """При общем дедлайне сначала даёт короткую попытку каждому файлу."""
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -112,7 +112,7 @@ def run_batch(files, outdir, max_nodes, options, deadline=None, *, workers=1, na
         count = min(workers, len(jobs))
         if len({job.output for job in jobs}) != len(jobs):
             count = 1
-        source = attempts(take, count, options, native, deadline)
+        source = attempts(take, count, options, native, deadline, native_progress=native_progress)
     else:
         source = _serial_attempts(take, options, save)
 

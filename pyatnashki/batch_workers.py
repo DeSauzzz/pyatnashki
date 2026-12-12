@@ -7,10 +7,10 @@ from .native_search import native_backend
 from .pipeline import process_file
 
 
-def _worker(connection, options, native):
+def _worker(connection, options, native, native_progress):
     with connection:
         try:
-            with native_backend(native):
+            with native_backend(native, live_progress=native_progress):
                 while True:
                     try:
                         path, limit, incumbent = connection.recv()
@@ -26,7 +26,7 @@ def _worker(connection, options, native):
             connection.send((None, error))
 
 
-def attempts(take, count, options, native, deadline):
+def attempts(take, count, options, native, deadline, *, native_progress=False):
     context = multiprocessing.get_context("spawn")
     workers, active = {}, {}
     try:
@@ -34,7 +34,7 @@ def attempts(take, count, options, native, deadline):
             if deadline is not None and monotonic() >= deadline:
                 break
             receiver, sender = context.Pipe()
-            worker = context.Process(target=_worker, args=(sender, options, native))
+            worker = context.Process(target=_worker, args=(sender, options, native, native_progress))
             try:
                 worker.start()
             except BaseException:
