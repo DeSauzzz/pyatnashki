@@ -1,0 +1,1048 @@
+From b8ed690a6347f5c0ff0b8a8fb0ef2e3a45a7710a Mon Sep 17 00:00:00 2001
+From: Codex <codex@example.invalid>
+Date: Tue, 8 Dec 2026 15:44:20 +0100
+Subject: [PATCH 1/3] Shorten constructive routes in local windows
+
+---
+ README.md                  |   7 +-
+ pyatnashki/constructive.py |  11 +-
+ pyatnashki/route_polish.py | 358 +++++++++++++++++++++++++++++++++++++
+ tests/test_route_polish.py |  33 ++++
+ 4 files changed, 405 insertions(+), 4 deletions(-)
+ create mode 100644 pyatnashki/route_polish.py
+ create mode 100644 tests/test_route_polish.py
+
+diff --git a/README.md b/README.md
+index d0c7ac8..753b418 100644
+--- a/README.md
++++ b/README.md
+@@ -55,8 +55,13 @@ python -m pyatnashki.validator results/field_result.txt
+ Он доставляет фишки по одной или группами, а небольшую оставшуюся область
+ решает по таблице состояний. Перед записью результата программа воспроизводит
+ все ходы штатным валидатором и рассчитывает стоимость по исходному `COST`.
++На полях больше 256 клеток решатель дополнительно сокращает маршрут в
++окнах 3 × 3, 2 × 4 и 4 × 2, если соответствующее окно помещается на поле.
++Он заменяет фрагменты на более дешёвые или, при равной стоимости, более
++короткие переходы между теми же расстановками, включая позицию пустой клетки.
+ Для тарифов за пределами безопасного диапазона Numba порядок сборки
+-выбирается с единичными весами, а стоимость всё равно считается по `COST`.
++выбирается с единичными весами и пропускается сокращение маршрута.
++Итоговая стоимость всё равно считается по исходному `COST`.
+ 
+ Результат помечается как конструктивное решение без доказательства
+ оптимальности. `--max-nodes`, `--ida-workers` и `--pdb` относятся к точному
+diff --git a/pyatnashki/constructive.py b/pyatnashki/constructive.py
+index e003ed0..8e8db4b 100644
+--- a/pyatnashki/constructive.py
++++ b/pyatnashki/constructive.py
+@@ -19,13 +19,18 @@ def construct_moves(board, rows, cols, costs):
+     # Keep weighted table distances and intermediate scores comfortably
+     # below the Numba kernels' int64 sentinel, including layer comparisons.
+     # The caller scores the resulting moves with the original Python ints.
+-    if not (vertical or horizontal) or max(vertical, horizontal) > 10**8:
++    weights_fit = max(vertical, horizontal) <= 10**8
++    if not (vertical or horizontal) or not weights_fit:
+         vertical = horizontal = 1
+ 
+-    initial = np.asarray(board, dtype=np.int32).copy()
++    initial = np.asarray(board, dtype=np.int32)
+     tables, finishes = _triple_tables_for(vertical, horizontal)
+-    codes = _triple_search(initial, rows, cols, tables, finishes,
++    codes = _triple_search(initial.copy(), rows, cols, tables, finishes,
+                            vertical, horizontal, 2)
++    if rows * cols > 256 and weights_fit and codes.size >= 4:
++        from .route_polish import shorten_route
++
++        codes = shorten_route(initial, rows, cols, codes, vertical, horizontal)
+     return [(code >> 2, code & 3) for code in codes.tolist()]
+ 
+ 
+diff --git a/pyatnashki/route_polish.py b/pyatnashki/route_polish.py
+new file mode 100644
+index 0000000..69606fd
+--- /dev/null
++++ b/pyatnashki/route_polish.py
+@@ -0,0 +1,358 @@
++"""Replace local parts of a complete sliding-puzzle route."""
++
++from functools import lru_cache
++
++import numpy as np
++from numba import njit
++
++from .constructive import (
++    _adjacent, _append_codes, _permutation_rank, _w_heap_pop, _w_heap_update,
++    _w_inf, _w_inf_steps, _w_tail,
++)
++
++
++def shorten_route(board, rows, cols, codes, vertical, horizontal):
++    """Minimize cost, then length, within a set of small local windows.
++
++    Weights are proportional to U+D and L+R. The difference between up
++    and down counts and the difference between left and right counts
++    are fixed for paths with identical endpoints. Consequently the axis
++    weights preserve comparison under the original directional prices.
++    """
++    for height, width in ((3, 3), (2, 4), (4, 2)):
++        if rows >= height and cols >= width and codes.size >= 4:
++            tables = _window_tables(height, width, vertical, horizontal)
++            codes, _ = _shorten_segments_dp(
++                board, cols, codes, height, width, tables, vertical, horizontal
++            )
++    return codes
++
++
++@njit(cache=True)
++def _build_window_bfs(height, width, blank_symbol):
++    """Full local permutation PDB with an arbitrary goal position of blank."""
++    size = height * width
++    capacity = 1
++    for i in range(2, size + 1):
++        capacity *= i
++    steps = np.full(capacity, -1, dtype=np.int32)
++    policy = np.full(capacity, -1, dtype=np.int8)
++    queue = np.empty(capacity, dtype=np.uint64)
++    encoded = np.uint64(0)
++    for i in range(size):
++        encoded |= np.uint64(i) << np.uint64(4 * i)
++    queue[0] = encoded
++    steps[0] = 0
++    head, tail = 0, 1
++    state = np.empty(size, dtype=np.int32)
++    while head < tail:
++        encoded = queue[head]
++        head += 1
++        blank = -1
++        for i in range(size):
++            state[i] = int((encoded >> np.uint64(4 * i)) & np.uint64(15))
++            if state[i] == blank_symbol:
++                blank = i
++        key = _permutation_rank(state)
++        for direction in range(4):
++            source = _adjacent(blank, direction, height, width)
++            if source < 0:
++                continue
++            tile = int(state[source])
++            state[blank], state[source] = tile, blank_symbol
++            nxt = _permutation_rank(state)
++            state[blank], state[source] = blank_symbol, tile
++            if steps[nxt] < 0:
++                steps[nxt] = steps[key] + 1
++                policy[nxt] = blank
++                change = np.uint64(tile ^ blank_symbol)
++                queue[tail] = (encoded ^ (change << np.uint64(4 * blank))
++                               ^ (change << np.uint64(4 * source)))
++                tail += 1
++    cost = steps.astype(np.int64)
++    cost[steps < 0] = _w_inf
++    steps[steps < 0] = _w_inf_steps
++    return cost, steps, policy
++
++
++
++@njit(cache=True)
++def _build_window_weighted(height, width, blank_symbol, vertical, horizontal):
++    size = height * width
++    capacity = 1
++    for i in range(2, size + 1):
++        capacity *= i
++    cost = np.full(capacity, _w_inf, dtype=np.int64)
++    steps = np.full(capacity, _w_inf_steps, dtype=np.int32)
++    policy = np.full(capacity, -1, dtype=np.int8)
++    encoded_state = np.empty(capacity, dtype=np.uint64)
++    heap = np.empty(capacity, dtype=np.int32)
++    where = np.full(capacity, -1, dtype=np.int32)
++    encoded = np.uint64(0)
++    for i in range(size):
++        encoded |= np.uint64(i) << np.uint64(4 * i)
++    encoded_state[0] = encoded
++    cost[0], steps[0] = 0, 0
++    count = _w_heap_update(0, heap, where, 0, cost, steps)
++    state = np.empty(size, dtype=np.int32)
++    while count:
++        key, count = _w_heap_pop(heap, where, count, cost, steps)
++        encoded = encoded_state[key]
++        blank = -1
++        for i in range(size):
++            state[i] = int((encoded >> np.uint64(4 * i)) & np.uint64(15))
++            if state[i] == blank_symbol:
++                blank = i
++        for direction in range(4):
++            source = _adjacent(blank, direction, height, width)
++            if source < 0:
++                continue
++            tile = int(state[source])
++            state[blank], state[source] = tile, blank_symbol
++            nxt = _permutation_rank(state)
++            state[blank], state[source] = blank_symbol, tile
++            if where[nxt] == -2:
++                continue
++            g = cost[key] + (vertical if direction < 2 else horizontal)
++            n = int(steps[key]) + 1
++            if g < cost[nxt] or (g == cost[nxt] and n < steps[nxt]):
++                cost[nxt], steps[nxt], policy[nxt] = g, n, blank
++                change = np.uint64(tile ^ blank_symbol)
++                encoded_state[nxt] = (encoded ^ (change << np.uint64(4 * blank))
++                                      ^ (change << np.uint64(4 * source)))
++                count = _w_heap_update(nxt, heap, where, count, cost, steps)
++    return cost, steps, policy
++
++
++
++@lru_cache(maxsize=16)
++def _window_table(height, width, blank_symbol, vertical, horizontal):
++    if blank_symbol == height * width - 1:
++        return _w_tail(height, width, vertical, horizontal)
++    if vertical == horizontal:
++        table = _build_window_bfs(height, width, blank_symbol)
++    else:
++        table = _build_window_weighted(height, width, blank_symbol, vertical, horizontal)
++    for array in table:
++        array.flags.writeable = False
++    return table
++
++
++
++def _window_tables(height, width, vertical, horizontal):
++    # Reflections preserve the axis weights. There are four goal-blank
++    # classes in 3x3: corner, either kind of edge midpoint, and centre.
++    result = []
++    for blank in range(height * width):
++        r, c = divmod(blank, width)
++        canonical = max(r, height - 1 - r) * width + max(c, width - 1 - c)
++        result.append(_window_table(height, width, canonical, vertical, horizontal))
++    return tuple(result)
++
++
++
++@njit(cache=True)
++def _reflect_cell(cell, height, width, flip_r, flip_c):
++    r, c = cell // width, cell % width
++    if flip_r:
++        r = height - 1 - r
++    if flip_c:
++        c = width - 1 - c
++    return r * width + c
++
++
++
++@njit(cache=True)
++def _segment_plan(blank, rows, cols, codes, height, width, tables,
++                  vertical, horizontal):
++    """Shortest path through original trajectory boundaries, not field states.
++
++    An edge replaces at most 128 moves inside one fixed local window. Its
++    endpoints are the complete original field states at those boundaries.
++    Only costs and predecessor indices are retained; no field snapshots.
++    """
++    length = codes.size
++    cost = np.empty(length + 1, dtype=np.int64)
++    steps = np.empty(length + 1, dtype=np.int64)
++    parent = np.empty(length + 1, dtype=np.int32)
++    windows = np.full(length + 1, -1, dtype=np.int32)
++    offsets = (cols, -cols, 1, -1)  # blank motion, opposite to tile motion
++    cost[0], steps[0], parent[0] = 0, 0, -1
++    for j in range(length):
++        direction = int(codes[j]) & 3
++        cost[j + 1] = cost[j] + (vertical if direction < 2 else horizontal)
++        steps[j + 1], parent[j + 1] = j + 1, j
++    original_cost = cost[length]
++    size = height * width
++    state = np.empty(size, dtype=np.int32)
++
++    for index in range(length):
++        direction = int(codes[index]) & 3
++        carried_cost = cost[index] + (vertical if direction < 2 else horizontal)
++        carried_steps = steps[index] + 1
++        if (carried_cost < cost[index + 1]
++                or (carried_cost == cost[index + 1] and carried_steps < steps[index + 1])):
++            cost[index + 1], steps[index + 1] = carried_cost, carried_steps
++            parent[index + 1], windows[index + 1] = index, -1
++
++        scan = blank
++        min_r = max_r = blank // cols
++        min_c = max_c = blank % cols
++        end = index
++        while end < length and end - index < 128:
++            source = scan + offsets[int(codes[end]) & 3]
++            r, c = source // cols, source % cols
++            nr0, nr1 = min(min_r, r), max(max_r, r)
++            nc0, nc1 = min(min_c, c), max(max_c, c)
++            if nr1 - nr0 >= height or nc1 - nc0 >= width:
++                break
++            min_r, max_r, min_c, max_c = nr0, nr1, nc0, nc1
++            scan = source
++            end += 1
++        if end - index < 2:
++            blank += offsets[direction]
++            continue
++
++        top, left = min(min_r, rows - height), min(min_c, cols - width)
++        local_blank = (blank // cols - top) * width + blank % cols - left
++        flip_r = local_blank // width < height - 1 - local_blank // width
++        flip_c = local_blank % width < width - 1 - local_blank % width
++        symbol = _reflect_cell(local_blank, height, width, flip_r, flip_c)
++        z = symbol
++        for k in range(size):
++            state[k] = k
++        distance, tail_steps, _ = tables[local_blank]
++        old_cost, lower_cost, lower_steps = np.int64(0), np.int64(0), 0
++        scan = blank
++        for j in range(index, end):
++            d = int(codes[j]) & 3
++            source = scan + offsets[d]
++            local_source = (source // cols - top) * width + source % cols - left
++            src = _reflect_cell(local_source, height, width, flip_r, flip_c)
++            tile = int(state[src])
++            dr = abs(z // width - tile // width) - abs(src // width - tile // width)
++            dc = abs(z % width - tile % width) - abs(src % width - tile % width)
++            lower_cost += vertical * dr + horizontal * dc
++            lower_steps += dr + dc
++            state[z], state[src] = tile, symbol
++            z, scan = src, source
++            old_cost += vertical if d < 2 else horizontal
++            span = j + 1 - index
++            # The original fragment already attains both lower bounds.
++            if old_cost == lower_cost and span == lower_steps:
++                continue
++            optimistic_cost = cost[index] + lower_cost
++            optimistic_steps = steps[index] + lower_steps
++            if (optimistic_cost > cost[j + 1]
++                    or (optimistic_cost == cost[j + 1] and optimistic_steps >= steps[j + 1])):
++                continue
++            key = _permutation_rank(state)
++            if (distance[key] == old_cost and tail_steps[key] >= span):
++                continue
++            value, n = cost[index] + distance[key], steps[index] + tail_steps[key]
++            if value < cost[j + 1] or (value == cost[j + 1] and n < steps[j + 1]):
++                cost[j + 1], steps[j + 1] = value, n
++                parent[j + 1], windows[j + 1] = index, top * cols + left
++        blank += offsets[direction]
++
++    improved = cost[length] < original_cost or steps[length] < length
++    # Reverse the selected predecessor chain in place for forward emission.
++    node, following = length, -1
++    while node >= 0:
++        previous = int(parent[node])
++        parent[node] = following
++        following, node = node, previous
++    return parent, windows, improved
++
++
++
++@njit(cache=True)
++def _segment_path(start, target, start_blank, target_blank, height, width, tables):
++    """Exact forward path for the endpoints selected by the segment planner."""
++    size = height * width
++    state = np.empty(size, dtype=np.int32)
++    flip_r = target_blank // width < height - 1 - target_blank // width
++    flip_c = target_blank % width < width - 1 - target_blank % width
++    for i in range(size):
++        for j in range(size):
++            if start[i] == target[j]:
++                a = _reflect_cell(i, height, width, flip_r, flip_c)
++                state[a] = _reflect_cell(j, height, width, flip_r, flip_c)
++                break
++    key = _permutation_rank(state)
++    _, steps, policy = tables[target_blank]
++    replacement = np.empty(int(steps[key]), dtype=np.int32)
++    z = _reflect_cell(start_blank, height, width, flip_r, flip_c)
++    local_blank = start_blank
++    for j in range(replacement.size):
++        src = int(policy[key])
++        original_source = _reflect_cell(src, height, width, flip_r, flip_c)
++        tile = int(start[original_source])
++        if original_source == local_blank + width:
++            direction = 0
++        elif original_source == local_blank - width:
++            direction = 1
++        elif original_source == local_blank + 1:
++            direction = 2
++        else:
++            direction = 3
++        replacement[j] = (tile << 2) | direction
++        start[local_blank], start[original_source] = tile, 0
++        local_blank = original_source
++        state[z], state[src] = state[src], state[z]
++        z = src
++        key = _permutation_rank(state)
++    return replacement
++
++
++
++@njit(cache=True)
++def _shorten_segments_dp(initial, cols, codes, height, width, tables,
++                          vertical, horizontal):
++    """Choose compatible exact replacements by dynamic programming."""
++    blank = 0
++    for p in range(initial.size):
++        if initial[p] == 0:
++            blank = p
++            break
++    rows = initial.size // cols
++    parent, windows, improved = _segment_plan(
++        blank, rows, cols, codes, height, width, tables, vertical, horizontal)
++    if not improved:
++        return codes, 0
++    board = initial.copy()
++    out = np.empty(max(64, codes.size), dtype=np.int32)
++    count, index, changes = 0, 0, 0
++    size = height * width
++    cells = np.empty(size, dtype=np.int32)
++    start = np.empty(size, dtype=np.int32)
++    target = np.empty(size, dtype=np.int32)
++    offsets = (cols, -cols, 1, -1)
++    while index < codes.size:
++        end = int(parent[index])
++        anchor = int(windows[end])
++        if anchor >= 0:
++            top, left = anchor // cols, anchor % cols
++            start_blank = (blank // cols - top) * width + blank % cols - left
++            for k in range(size):
++                cells[k] = anchor + (k // width) * cols + k % width
++                start[k] = board[cells[k]]
++        # Keep the original trajectory for the next selected boundary.
++        for j in range(index, end):
++            source = blank + offsets[int(codes[j]) & 3]
++            board[blank], board[source] = board[source], 0
++            blank = source
++        if anchor < 0:
++            out, count = _append_codes(out, count, codes[index:end])
++        else:
++            target_blank = -1
++            for k in range(size):
++                target[k] = board[cells[k]]
++                if target[k] == 0:
++                    target_blank = k
++            replacement = _segment_path(
++                start, target, start_blank, target_blank, height, width, tables)
++            out, count = _append_codes(out, count, replacement)
++            changes += 1
++        index = end
++    return out[:count].copy(), changes
+diff --git a/tests/test_route_polish.py b/tests/test_route_polish.py
+new file mode 100644
+index 0000000..c7e5ba8
+--- /dev/null
++++ b/tests/test_route_polish.py
+@@ -0,0 +1,33 @@
++import unittest
++
++import numpy as np
++
++from pyatnashki.model import Problem
++from pyatnashki.route_polish import shorten_route
++from pyatnashki.validator import validate_order
++
++
++class RoutePolishTests(unittest.TestCase):
++    def test_removes_cycle_and_preserves_following_move(self):
++        # The blank starts in the bottom-middle cell. Three turns around
++        # the same square return the blank and all three tiles to that state.
++        board = [1, 2, 3, 4, 5, 6, 7, 0, 8]
++        cycle = [
++            (5, 1), (6, 2), (8, 0), (5, 3),
++            (6, 1), (8, 2), (5, 0), (6, 3),
++            (8, 1), (5, 2), (6, 0), (8, 3),
++        ]
++        moves = cycle + [(8, 2)]
++        codes = np.array([(tile << 2) | direction for tile, direction in moves], dtype=np.int32)
++        initial = np.asarray(board, dtype=np.int32)
++        for prices in ([1, 1, 1, 1], [0, 0, 3, 1]):
++            with self.subTest(prices=prices):
++                problem = Problem(3, 3, board, prices, cost_given=True)
++                expected = validate_order(problem, moves)
++                self.assertEqual((expected.code, expected.P), (0, 8))
++                vertical, horizontal = prices[0] + prices[1], prices[2] + prices[3]
++                shortened = shorten_route(initial, 3, 3, codes, vertical, horizontal)
++                result = [(code >> 2, code & 3) for code in shortened.tolist()]
++                checked = validate_order(problem, result)
++                self.assertEqual((checked.code, checked.final), (0, expected.final))
++                self.assertEqual(result, [(8, 2)])
+-- 
+2.56.1
+
+
+From 8c601d2c83c305da1e1ffdef58b6b7a4ac13fb5f Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 20:53:40 +0100
+Subject: [PATCH 2/3] Speed up large-board placement and compare constructive
+ routes
+
+---
+ README.md                  |   7 ++-
+ pyatnashki/cli.py          |   6 +-
+ pyatnashki/constructive.py | 121 +++++++++++++++++++++++++++++++------
+ pyatnashki/pipeline.py     |   8 +--
+ pyatnashki/solver.py       |   4 +-
+ tests/test_workflow.py     |  21 +++++++
+ 6 files changed, 141 insertions(+), 26 deletions(-)
+
+diff --git a/README.md b/README.md
+index 753b418..dd5dfa9 100644
+--- a/README.md
++++ b/README.md
+@@ -30,6 +30,7 @@ python -m pyatnashki reference/ -o /tmp/pyatnashki-reference
+ | `--max-nodes N` | `5000000` | Лимит хранимых состояний в A* и раскрытых узлов в IDA*. Больший лимит позволяет решать более тяжёлые позиции и может увеличить время и потребление памяти. Исчерпание лимита выводится отдельным сообщением. |
+ | `--best-effort` | Выключен | Для 4 × 4 с разными суммами `U + D` и `L + R` сохраняет допустимый `ORDER`, если точный поиск достиг лимита. Показывает верхнюю оценку `F` и максимальный возможный разрыв. |
+ | `--constructive` | Выключен | Собирает поле по строкам и столбцам. Предназначен прежде всего для больших полей, на которых точный поиск может исчерпать лимит. |
++| `--constructive-compare` | Выключен | На полях больше 256 клеток пробует второй порядок послойной сборки и выбирает маршрут по стоимости, затем по числу ходов. |
+ | `--ida-workers N` | `1` | Число потоков одного поиска IDA*. Большие значения могут ускорить тяжёлые позиции. Лёгкие позиции и файлы каталога обрабатываются обычным последовательным путём. |
+ | `--pdb {6-6-3,7-8}` | `6-6-3` | Разбиение фишек для нижней оценки IDA* на сложных полях 4 × 4. PDB 7–8 сокращает поиск ценой увеличения объёма таблиц с 32 до 550 МиБ. |
+ | `-h`, `--help` |  | Показать справку. |
+@@ -65,7 +66,11 @@ python -m pyatnashki.validator results/field_result.txt
+ 
+ Результат помечается как конструктивное решение без доказательства
+ оптимальности. `--max-nodes`, `--ida-workers` и `--pdb` относятся к точному
+-поиску. `--constructive` и `--best-effort` выбираются по отдельности.
++поиску. Для второго варианта сборки запустите `--constructive-compare`
++вместо `--constructive`. При ненулевых тарифах по обеим осям второй проход
++меняет оси местами. Если одна ось бесплатна, он уменьшает вес манхэттенской
++оценки при выборе слоя и способа укладки фишек. Второй проход требует
++дополнительного времени. Режимы сборки и `--best-effort` выбираются по отдельности.
+ Вход с блоком `ORDER` проверяется как обычно. При первом запуске режима
+ Numba компилирует функции и строит таблицы для заданных весов.
+ 
+diff --git a/pyatnashki/cli.py b/pyatnashki/cli.py
+index 290a93d..94edab9 100644
+--- a/pyatnashki/cli.py
++++ b/pyatnashki/cli.py
+@@ -29,6 +29,8 @@ def main(argv=None):
+                       help="сохранить допустимое решение при лимите поиска на 4 × 4 с разными тарифами по осям")
+     mode.add_argument("--constructive", action="store_true",
+                       help="собрать поле послойно без доказательства оптимальности")
++    mode.add_argument("--constructive-compare", action="store_true",
++                      help="на больших полях сравнить два порядка послойной сборки")
+     ap.add_argument("--ida-workers", type=int, default=1,
+                     help="число потоков IDA* для сложных полей 4 × 4 (по умолчанию 1)")
+     ap.add_argument("--pdb", choices=PDB_CHOICES, default=DEFAULT_PDB,
+@@ -50,7 +52,9 @@ def main(argv=None):
+     for path in files:
+         try:
+             res = process_file(path, args.max_nodes, ida_workers=args.ida_workers, pdb=args.pdb,
+-                               best_effort=args.best_effort, constructive=args.constructive)
++                               best_effort=args.best_effort,
++                               constructive=args.constructive or args.constructive_compare,
++                               compare_strategies=args.constructive_compare)
+         except PDBCacheError as error:
+             ap.exit(2, f"{ap.prog}: {error}\n")
+         name = os.path.splitext(os.path.basename(path))[0] + "_result.txt"
+diff --git a/pyatnashki/constructive.py b/pyatnashki/constructive.py
+index 8e8db4b..933a2df 100644
+--- a/pyatnashki/constructive.py
++++ b/pyatnashki/constructive.py
+@@ -7,7 +7,7 @@ import numpy as np
+ from numba import njit
+ 
+ 
+-def construct_moves(board, rows, cols, costs):
++def construct_moves(board, rows, cols, costs, *, compare_strategies=False):
+     """Solve a reachable rectangle with at least two rows and columns."""
+     vertical = costs[0] + costs[1]
+     horizontal = costs[2] + costs[3]
+@@ -27,13 +27,46 @@ def construct_moves(board, rows, cols, costs):
+     tables, finishes = _triple_tables_for(vertical, horizontal)
+     codes = _triple_search(initial.copy(), rows, cols, tables, finishes,
+                            vertical, horizontal, 2)
+-    if rows * cols > 256 and weights_fit and codes.size >= 4:
+-        from .route_polish import shorten_route
+-
+-        codes = shorten_route(initial, rows, cols, codes, vertical, horizontal)
++    if rows * cols > 256 and codes.size >= 4:
++        if weights_fit:
++            from .route_polish import shorten_route
++
++            codes = shorten_route(initial, rows, cols, codes, vertical, horizontal)
++        if compare_strategies:
++            if min(vertical, horizontal) == 0:
++                # With a free axis, favour routes that make more use of it
++                # instead of committing early to a large Manhattan decrease.
++                alternate = _triple_search(initial.copy(), rows, cols, tables, finishes,
++                                           vertical, horizontal, 1)
++            else:
++                alternate = _solve_transposed(initial, rows, cols, vertical, horizontal)
++            if weights_fit:
++                alternate = shorten_route(initial, rows, cols, alternate, vertical, horizontal)
++            if _route_key(alternate, costs) < _route_key(codes, costs):
++                codes = alternate
+     return [(code >> 2, code & 3) for code in codes.tolist()]
+ 
+ 
++def _route_key(codes, costs):
++    counts = np.bincount(codes & 3, minlength=4)
++    return sum(int(count) * price for count, price in zip(counts, costs)), codes.size
++
++
++def _solve_transposed(board, rows, cols, vertical, horizontal):
++    """Run the same solver with rows and columns exchanged, including goals."""
++    targets = np.arange(board.size - 1, dtype=np.int32)
++    labels = np.empty(board.size, dtype=np.int32)
++    labels[0] = 0
++    labels[1:] = (targets % cols) * rows + targets // cols + 1
++    transposed = labels[board.reshape(rows, cols).T.ravel()]
++    tables, finishes = _triple_tables_for(horizontal, vertical)
++    codes = _triple_search(transposed, cols, rows, tables, finishes,
++                           horizontal, vertical, 2)
++    transposed_targets = (codes >> 2) - 1
++    tiles = (transposed_targets % rows) * cols + transposed_targets // rows + 1
++    return (tiles << 2) | ((codes & 3) ^ 2)
++
++
+ @njit(cache=True)
+ def _move(board, positions, blank, source, cols, log, count):
+     """Slide tile at `source` into blank. Returns updated blank, log and count."""
+@@ -163,12 +196,45 @@ def _tile_distances(origin, goal, cols, locked, distances, queue):
+     return -1
+ 
+ 
++@njit(cache=True)
++def _monotone_tile_paths(origin, goal, cols, locked, distances):
++    """Mark Manhattan-shortest paths inside the rectangle from goal to origin.
++
++    Such paths also minimize any nonnegative axis weights, then step count.
++    """
++    origin_row, origin_col = divmod(origin, cols)
++    goal_row, goal_col = divmod(goal, cols)
++    row_count = abs(origin_row - goal_row) + 1
++    col_count = abs(origin_col - goal_col) + 1
++    row_step = cols if origin_row >= goal_row else -cols
++    col_step = 1 if origin_col >= goal_col else -1
++    for r in range(row_count):
++        cell = goal + r * row_step
++        for c in range(col_count):
++            reachable = ((r == 0 and c == 0)
++                         or (r > 0 and distances[cell - row_step] >= 0)
++                         or (c > 0 and distances[cell - col_step] >= 0))
++            distances[cell] = r + c if reachable and not locked[cell] else -1
++            cell += col_step
++    return distances[origin] >= 0
++
++
++@njit(cache=True, inline="always")
++def _toward_goal(current, nxt, direction, goal_row, goal_col, cols):
++    if direction < 2:
++        line = current // cols
++        target = goal_row
++        next_line = nxt // cols
++    else:
++        line = current % cols
++        target = goal_col
++        next_line = nxt % cols
++    return abs(next_line - target) < abs(line - target)
++
++
+ @njit(cache=True)
+ def _md_change(tile, source, destination, cols):
+-    goal = tile - 1
+-    gr, gc = goal // cols, goal % cols
+-    return (abs(destination // cols - gr) + abs(destination % cols - gc)
+-            - abs(source // cols - gr) - abs(source % cols - gc))
++    return _w_weighted_change(tile, source, destination, cols, 1, 1)
+ 
+ 
+ @njit(cache=True)
+@@ -266,16 +332,20 @@ def _place_tile(tile, goal, board, positions, blank, cols, locked,
+         return blank, log, count, stamp
+     if locked[goal] or locked[origin]:
+         return blank, log, -1, stamp
+-    if _tile_distances(origin, goal, cols, locked, tile_path, queue) < 0:
++    monotone = _monotone_tile_paths(origin, goal, cols, locked, tile_path)
++    if not monotone and _tile_distances(origin, goal, cols, locked, tile_path, queue) < 0:
+         return blank, log, -1, stamp
+     rows = board.size // cols
++    goal_row, goal_col = divmod(goal, cols)
+     destinations = np.empty(4, dtype=np.int32)
+     while int(positions[tile]) != goal:
+         current = int(positions[tile])
+         n = 0
+         for direction in range(4):
+             nxt = _adjacent(current, direction, rows, cols)
+-            if nxt >= 0 and tile_path[nxt] == tile_path[current] - 1:
++            if (nxt >= 0
++                    and (not monotone or _toward_goal(current, nxt, direction, goal_row, goal_col, cols))
++                    and tile_path[nxt] == tile_path[current] - 1):
+                 destinations[n] = nxt
+                 n += 1
+         stamp += 1
+@@ -800,12 +870,16 @@ def _w_heap_pop(heap, where, count, distance, steps):
+     return result, count
+ 
+ 
+-@njit(cache=True)
++@njit(cache=True, inline="always")
+ def _w_weighted_change(tile, source, destination, cols, vertical, horizontal):
++    """Manhattan change for one adjacent slide. Only one axis changes."""
+     goal = tile - 1
+-    gr, gc = goal // cols, goal % cols
+-    return (vertical * (abs(destination // cols - gr) - abs(source // cols - gr))
+-            + horizontal * (abs(destination % cols - gc) - abs(source % cols - gc)))
++    if abs(destination - source) == cols:
++        before, target, weight = source // cols, goal // cols, vertical
++    else:
++        before, target, weight = source % cols, goal % cols, horizontal
++    closer = (before < target) if destination > source else (before > target)
++    return -weight if closer else weight
+ 
+ 
+ @njit(cache=True)
+@@ -957,11 +1031,16 @@ def _w_put_tile(tile, goal, board, positions, blank, cols, locked, scratch,
+     origin = int(positions[tile])
+     if origin == goal:
+         return blank, log, count, stamp
+-    if not _w_tile_costs(origin, goal, cols, locked, scratch, vertical, horizontal):
++    if locked[goal] or locked[origin]:
++        return blank, log, -1, stamp
++    monotone_distances = scratch[3]
++    monotone = _monotone_tile_paths(origin, goal, cols, locked, monotone_distances)
++    if not monotone and not _w_tile_costs(origin, goal, cols, locked, scratch, vertical, horizontal):
+         return blank, log, -1, stamp
+     td, ts = scratch[11], scratch[12]
+     destinations = np.empty(4, dtype=np.int32)
+     rows = board.size // cols
++    goal_row, goal_col = divmod(goal, cols)
+     while int(positions[tile]) != goal:
+         current = int(positions[tile])
+         n = 0
+@@ -970,8 +1049,14 @@ def _w_put_tile(tile, goal, board, positions, blank, cols, locked, scratch,
+             nxt = _adjacent(current, direction, rows, cols)
+             if nxt < 0 or locked[nxt]:
+                 continue
+-            weight = vertical if direction < 2 else horizontal
+-            if td[nxt] != _w_inf and weight + td[nxt] == td[current] and int(ts[nxt]) + 1 == ts[current]:
++            if monotone:
++                follows_path = (_toward_goal(current, nxt, direction, goal_row, goal_col, cols)
++                                and monotone_distances[nxt] == monotone_distances[current] - 1)
++            else:
++                weight = vertical if direction < 2 else horizontal
++                follows_path = (td[nxt] != _w_inf and weight + td[nxt] == td[current]
++                                and int(ts[nxt]) + 1 == ts[current])
++            if follows_path:
+                 destinations[n] = nxt
+                 n += 1
+         length, _, _, chosen, stamp = _blank_many_weighted(
+diff --git a/pyatnashki/pipeline.py b/pyatnashki/pipeline.py
+index 179b0df..b82de82 100644
+--- a/pyatnashki/pipeline.py
++++ b/pyatnashki/pipeline.py
+@@ -33,10 +33,10 @@ def _check_mode(prob, res):
+         res.detail = " | ".join(filter(None, (res.detail, output.no_solution().strip())))
+ 
+ 
+-def _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, constructive):
++def _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, constructive, compare_strategies):
+     lower_cost = None
+     if constructive:
+-        code, moves = solve_constructive(prob)
++        code, moves = solve_constructive(prob, compare_strategies=compare_strategies)
+     elif best_effort:
+         code, moves, expanded, lower_cost = solve_best_effort(prob, max_nodes, ida_workers=ida_workers, pdb=pdb)
+     else:
+@@ -73,7 +73,7 @@ def _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, constructiv
+ 
+ 
+ def process_file(path, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB,
+-                 best_effort=False, constructive=False):
++                 best_effort=False, constructive=False, compare_strategies=False):
+     """Возвращает TestResult; текст файла результата - в поле text."""
+     t0 = time.perf_counter()
+     res = TestResult(test=os.path.basename(path))
+@@ -86,6 +86,6 @@ def process_file(path, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB,
+         if prob.order is not None:
+             _check_mode(prob, res)
+         else:
+-            _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, constructive)
++            _solve_mode(prob, res, max_nodes, ida_workers, pdb, best_effort, constructive, compare_strategies)
+     res.time = f"{time.perf_counter() - t0:.3f}"
+     return res
+diff --git a/pyatnashki/solver.py b/pyatnashki/solver.py
+index 9899d15..2136de5 100644
+--- a/pyatnashki/solver.py
++++ b/pyatnashki/solver.py
+@@ -46,7 +46,7 @@ def solve_optimal(prob: Problem, max_nodes: int, *, ida_workers=1, pdb=DEFAULT_P
+                          ida_workers=ida_workers, pdb=pdb)
+ 
+ 
+-def solve_constructive(prob: Problem):
++def solve_constructive(prob: Problem, *, compare_strategies=False):
+     """Возвращает полный путь для достижимого поля без доказательства оптимальности."""
+     if not is_solvable(prob):
+         return NOT_FOUND, []
+@@ -56,7 +56,7 @@ def solve_constructive(prob: Problem):
+ 
+     from .constructive import construct_moves
+ 
+-    return SOLVED, construct_moves(prob.board, prob.N, prob.M, prob.cost)
++    return SOLVED, construct_moves(prob.board, prob.N, prob.M, prob.cost, compare_strategies=compare_strategies)
+ 
+ 
+ def solve_best_effort(prob, max_nodes, *, ida_workers=1, pdb=DEFAULT_PDB):
+diff --git a/tests/test_workflow.py b/tests/test_workflow.py
+index 4f7c9aa..a3e2735 100644
+--- a/tests/test_workflow.py
++++ b/tests/test_workflow.py
+@@ -97,6 +97,27 @@ class PuzzleWorkflowTests(TestCase):
+         with patch("pyatnashki.pipeline.solve_constructive", side_effect=AssertionError):
+             self.assertEqual(self.process(board, constructive=True).result, "ORDER корректен")
+ 
++    def test_constructive_compare_preserves_rectangular_goal_and_cost(self):
++        rows, cols = 17, 19
++        board = list(range(1, rows * cols)) + [0]
++        blank = len(board) - 1
++        for offset in (-1, -cols, -1, -cols, 1, -cols, -1, -cols, 1, 1, cols, -1):
++            source = blank + offset
++            board[blank], board[source] = board[source], board[blank]
++            blank = source
++        lines = [" ".join(str(tile) if tile else "=" for tile in board[i:i + cols])
++                 for i in range(0, len(board), cols)]
++        for prices in ("3 1 2 1 /", "0 0 2 1 /", f"{10**20} 0 1 0 /"):
++            with self.subTest(prices=prices):
++                text = "\n".join(["DATA", f"SIZE {rows} {cols}", *lines, "/", "COST", prices])
++                baseline = self.process(text, 1, constructive=True)
++                candidate = self.process(text, 1, constructive=True, compare_strategies=True)
++                self.assertEqual(candidate.result, "собрано конструктивно")
++                self.assertEqual(candidate.P, rows * cols - 1)
++                self.assertLessEqual((candidate.cost, candidate.moves), (baseline.cost, baseline.moves))
++                checked = check_order(parse_text(candidate.text))
++                self.assertEqual((checked.code, checked.P, checked.cost), (0, candidate.P, candidate.cost))
++
+     def test_large_cost_on_small_board_preserves_exact_arithmetic(self):
+         problem = parse_text(
+             "DATA\nSIZE 2 3\n1 2 3\n= 4 5\n/\nCOST\n0 0 100000000000000000000 0 /\n"
+-- 
+2.56.1
+
+
+From 75d55d3da1217cf1766d4ef44b6aaf2d87910165 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 21:42:30 +0100
+Subject: [PATCH 3/3] Refine large-board routes with bounded 4x4 search
+
+---
+ README.md                  |   9 +--
+ pyatnashki/constructive.py |   3 +
+ pyatnashki/route_wide.py   | 127 +++++++++++++++++++++++++++++++++++++
+ tests/test_route_polish.py |  26 ++++++++
+ 4 files changed, 161 insertions(+), 4 deletions(-)
+ create mode 100644 pyatnashki/route_wide.py
+
+diff --git a/README.md b/README.md
+index dd5dfa9..9952da8 100644
+--- a/README.md
++++ b/README.md
+@@ -56,10 +56,11 @@ python -m pyatnashki.validator results/field_result.txt
+ Он доставляет фишки по одной или группами, а небольшую оставшуюся область
+ решает по таблице состояний. Перед записью результата программа воспроизводит
+ все ходы штатным валидатором и рассчитывает стоимость по исходному `COST`.
+-На полях больше 256 клеток решатель дополнительно сокращает маршрут в
+-окнах 3 × 3, 2 × 4 и 4 × 2, если соответствующее окно помещается на поле.
+-Он заменяет фрагменты на более дешёвые или, при равной стоимости, более
+-короткие переходы между теми же расстановками, включая позицию пустой клетки.
++На полях больше 256 клеток решатель сокращает маршрут по таблицам для окон
++3 × 3, 2 × 4 и 4 × 2. Затем для отдельных фрагментов он запускает A* в окнах
++4 × 4 с ограничением на число раскрытий. Замена сохраняет начальное и
++конечное состояния фрагмента, включая позицию пустой клетки. При равной
++стоимости решатель предпочитает более короткий маршрут.
+ Для тарифов за пределами безопасного диапазона Numba порядок сборки
+ выбирается с единичными весами и пропускается сокращение маршрута.
+ Итоговая стоимость всё равно считается по исходному `COST`.
+diff --git a/pyatnashki/constructive.py b/pyatnashki/constructive.py
+index 933a2df..4e1ee2d 100644
+--- a/pyatnashki/constructive.py
++++ b/pyatnashki/constructive.py
+@@ -30,8 +30,10 @@ def construct_moves(board, rows, cols, costs, *, compare_strategies=False):
+     if rows * cols > 256 and codes.size >= 4:
+         if weights_fit:
+             from .route_polish import shorten_route
++            from .route_wide import polish_wider
+ 
+             codes = shorten_route(initial, rows, cols, codes, vertical, horizontal)
++            codes = polish_wider(initial, rows, cols, codes, vertical, horizontal)
+         if compare_strategies:
+             if min(vertical, horizontal) == 0:
+                 # With a free axis, favour routes that make more use of it
+@@ -42,6 +44,7 @@ def construct_moves(board, rows, cols, costs, *, compare_strategies=False):
+                 alternate = _solve_transposed(initial, rows, cols, vertical, horizontal)
+             if weights_fit:
+                 alternate = shorten_route(initial, rows, cols, alternate, vertical, horizontal)
++                alternate = polish_wider(initial, rows, cols, alternate, vertical, horizontal)
+             if _route_key(alternate, costs) < _route_key(codes, costs):
+                 codes = alternate
+     return [(code >> 2, code & 3) for code in codes.tolist()]
+diff --git a/pyatnashki/route_wide.py b/pyatnashki/route_wide.py
+new file mode 100644
+index 0000000..30692aa
+--- /dev/null
++++ b/pyatnashki/route_wide.py
+@@ -0,0 +1,127 @@
++"""Bounded endpoint-to-endpoint search for non-overlapping 4x4 fragments."""
++from heapq import heappop, heappush
++
++import numpy as np
++from numba import njit
++
++from .constructive import _adjacent, _move
++
++
++@njit(cache=True)
++def _cheaper_window_path(goal, blank, goal_blank, vertical, horizontal, budget, cutoff_cost, cutoff_steps):
++    """Search the exact local permutation, using Manhattan bounds on cost and length."""
++    state = np.uint64(0)
++    target = np.uint64(0)
++    for i in range(16):
++        state |= np.uint64(i) << np.uint64(4 * i)
++        target |= np.uint64(goal[i]) << np.uint64(4 * i)
++    destination = np.empty(16, np.int32)
++    for i in range(16):
++        destination[goal[i]] = i
++    h, length = np.int64(0), 0
++    for i in range(16):
++        if i != blank:
++            r, c = divmod(i, 4)
++            tr, tc = divmod(destination[i], 4)
++            h += vertical * abs(r - tr) + horizontal * abs(c - tc)
++            length += abs(r - tr) + abs(c - tc)
++    estimate = (h, length)
++    empty = np.empty(0, np.int32)
++    if estimate >= (cutoff_cost, cutoff_steps):
++        return False, empty
++    best = {state: (np.int64(0), np.int64(0), np.uint64(0), -1)}
++    queue = [(h, length, np.int64(0), np.int64(0), state, blank)]
++    nodes = 0
++    while queue and nodes < budget:
++        f, fs, g, n, current, z = heappop(queue)
++        if best[current][:2] != (g, n):
++            continue
++        if current == target and z == goal_blank:
++            path = np.empty(n, np.int32)
++            for i in range(n - 1, -1, -1):
++                _, _, parent, source = best[current]
++                path[i] = source
++                current = parent
++            return True, path
++        nodes += 1
++        for direction in range(4):
++            source = _adjacent(z, direction, 4, 4)
++            if source < 0:
++                continue
++            shift = np.uint64(4 * source)
++            tile = (current >> shift) & np.uint64(15)
++            tr, tc = divmod(int(destination[int(tile)]), 4)
++            r, c = divmod(z, 4)
++            sr, sc = divmod(source, 4)
++            farther = abs(r - tr) + abs(c - tc) > abs(sr - tr) + abs(sc - tc)
++            weight = vertical if direction < 2 else horizontal
++            next_f, next_fs = f + 2 * weight * farther, fs + 2 * farther
++            if (next_f, next_fs) >= (cutoff_cost, cutoff_steps):
++                continue
++            change = tile ^ np.uint64(blank)
++            neighbor = current ^ (change << shift) ^ (change << np.uint64(4 * z))
++            label = (g + weight, n + 1)
++            if neighbor in best and best[neighbor][:2] <= label:
++                continue
++            best[neighbor] = (label[0], label[1], current, source)
++            heappush(queue, (next_f, next_fs, label[0], label[1], neighbor, source))
++    return False, empty
++
++
++@njit(cache=True)
++def polish_wider(initial, rows, cols, codes, vertical, horizontal):
++    """Replace disjoint route fragments with cheaper paths in a 4x4 window."""
++    if min(rows, cols) < 4 or codes.size < 10:
++        return codes
++    offsets = (cols, -cols, 1, -1)
++    blanks = np.empty(codes.size + 1, np.int32)
++    blanks[0] = np.argmin(initial)
++    for i, code in enumerate(codes):
++        blanks[i + 1] = blanks[i] + offsets[code & 3]
++    board = initial.copy()
++    positions = np.empty(board.size, np.int32)
++    for cell in range(board.size):
++        positions[board[cell]] = cell
++    result = np.empty(codes.size, np.int32)
++    count, tried = 0, 0
++    max_attempts = max(1, codes.size // 12)
++    labels = np.arange(16, dtype=np.int32)
++    i = 0
++    while i < codes.size:
++        z = int(blanks[i])
++        if i % 4 == 0 and tried < max_attempts:
++            end = i
++            r0, c0 = divmod(z, cols)
++            r1, c1 = r0, c0
++            old = np.int64(0)
++            for j in range(i, min(i + 48, codes.size)):
++                r, c = divmod(int(blanks[j + 1]), cols)
++                if max(r1, r) - min(r0, r) >= 4 or max(c1, c) - min(c0, c) >= 4:
++                    break
++                r0, r1, c0, c1 = min(r0, r), max(r1, r), min(c0, c), max(c1, c)
++                end = j + 1
++                old += vertical if (codes[j] & 3) < 2 else horizontal
++            wider_window = (r1 - r0 >= 2 and c1 - c0 >= 2) or r1 - r0 == 3 or c1 - c0 == 3
++            if end - i >= 10 and wider_window:
++                top, left = min(r0, rows - 4), min(c0, cols - 4)
++                start_blank = (z // cols - top) * 4 + z % cols - left
++                goal = labels.copy()
++                local_blank = start_blank
++                for j in range(i, end):
++                    b = int(blanks[j + 1])
++                    dest = (b // cols - top) * 4 + b % cols - left
++                    goal[local_blank], goal[dest] = goal[dest], goal[local_blank]
++                    local_blank = dest
++                tried += 1
++                found, path = _cheaper_window_path(
++                    goal, start_blank, local_blank, vertical, horizontal, 384, old, end - i)
++                if found:
++                    for dest in path:
++                        new = (top + dest // 4) * cols + left + dest % 4
++                        z, result, count = _move(board, positions, z, new, cols, result, count)
++                    i = end
++                    continue
++        new = int(blanks[i + 1])
++        _, result, count = _move(board, positions, z, new, cols, result, count)
++        i += 1
++    return result[:count]
+diff --git a/tests/test_route_polish.py b/tests/test_route_polish.py
+index c7e5ba8..b4e5449 100644
+--- a/tests/test_route_polish.py
++++ b/tests/test_route_polish.py
+@@ -4,10 +4,36 @@ import numpy as np
+ 
+ from pyatnashki.model import Problem
+ from pyatnashki.route_polish import shorten_route
++from pyatnashki.route_wide import polish_wider
+ from pyatnashki.validator import validate_order
+ 
+ 
+ class RoutePolishTests(unittest.TestCase):
++    def test_wide_window_preserves_endpoint_with_a_free_axis(self):
++        rows, cols = 17, 19
++        goal = list(range(1, rows * cols)) + [0]
++        start = goal.copy()
++        start[-2], start[-1] = start[-1], start[-2]
++        board = start.copy()
++        blank = len(board) - 2
++        offsets = (cols, -cols, 1, -1)
++        codes = []
++        for direction in (3, 3, 1, 1, 1, 2, 3, 0, 0, 0, 2, 2, 3, 2, 2):
++            source = blank + offsets[direction]
++            codes.append((board[source] << 2) | direction)
++            board[blank], board[source] = board[source], 0
++            blank = source
++
++        problem = Problem(rows, cols, start, [0, 0, 2, 1], cost_given=True)
++        original = validate_order(problem, [(code >> 2, code & 3) for code in codes])
++        self.assertEqual((original.code, original.final), (0, goal))
++        shortened = polish_wider(np.asarray(start, dtype=np.int32), rows, cols,
++                                  np.asarray(codes, dtype=np.int32), 0, 3)
++        moves = [(code >> 2, code & 3) for code in shortened.tolist()]
++        checked = validate_order(problem, moves)
++        self.assertEqual((checked.code, checked.final), (0, goal))
++        self.assertEqual(moves, [(rows * cols - 1, 2)])
++
+     def test_removes_cycle_and_preserves_following_move(self):
+         # The blank starts in the bottom-middle cell. Three turns around
+         # the same square return the blank and all three tiles to that state.
+-- 
+2.56.1
+
