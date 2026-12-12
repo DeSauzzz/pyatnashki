@@ -55,6 +55,26 @@ class DeadlineTests(TestCase):
             self.assertEqual(calls[:2], [("a.txt", 8192), ("b.txt", 8192)])
             self.assertCountEqual(calls[2:], [("a.txt", 12_000), ("b.txt", 12_000)])
 
+    def test_retry_budget_threshold_puts_cheaper_pending_attempts_first(self):
+        with TemporaryDirectory() as temp:
+            calls = []
+
+            def attempt(path, limit, **options):
+                calls.append((path, limit))
+                if path == "a.txt" and limit <= 32_768:
+                    return TestResult(path, "решение", "превышен лимит узлов")
+                if path == "b.txt" and limit == 8_192:
+                    return TestResult(path, "решение", "найдено при лимите поиска", moves=12, F=100,
+                                      upper_f=102)
+                return TestResult(path, "решение", "решено", moves=10, F=102, upper_f=102)
+
+            with patch("pyatnashki.batch.process_file", side_effect=attempt):
+                self.assertTrue(run_batch(["a.txt", "b.txt"], temp, 131_072, {"incumbent": None},
+                                          monotonic() + 30, prioritize_nodes=32_768))
+            self.assertEqual(calls, [
+                ("a.txt", 8_192), ("b.txt", 8_192), ("a.txt", 32_768), ("b.txt", 32_768), ("a.txt", 131_072),
+            ])
+
     def test_deadline_stops_busy_worker_and_keeps_written_file(self):
         script = """
 import ctypes
