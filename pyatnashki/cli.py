@@ -31,6 +31,8 @@ def main(argv=None, *, deadline=None):
     ap.add_argument("--max-nodes", type=int, default=DEFAULT_MAX_NODES)
     ap.add_argument("--time-limit", type=float,
                     help="общий лимит времени в секундах для обработки файла или каталога")
+    ap.add_argument("--prioritize-nodes", type=int,
+                    help="при дедлайне дать приоритет повторным попыткам с лимитом до N узлов", metavar="N")
     ap.add_argument("--best-effort", action="store_true",
                     help="сохранить допустимое решение при лимите поиска на 4 × 4 с разными тарифами по осям")
     ap.add_argument("--perimeter", action="store_true",
@@ -62,6 +64,8 @@ def main(argv=None, *, deadline=None):
             ap.error("--time-limit должен быть положительным числом секунд")
         if args.max_nodes < 1:
             ap.error("для --time-limit нужен положительный --max-nodes")
+    if args.prioritize_nodes is not None and (args.prioritize_nodes < 1 or args.time_limit is None):
+        ap.error("--prioritize-nodes требует положительного числа узлов и --time-limit")
     if args.incumbent is not None and not args.incumbent.exists():
         ap.error(f"не найден файл или каталог прежних результатов: {args.incumbent}")
     if args.incumbent is not None and os.path.isdir(args.input) and not args.incumbent.is_dir():
@@ -101,7 +105,7 @@ def _run(args, deadline):
                    refine_segments=args.refine_segments, parberry=args.parberry, incumbent=args.incumbent,
                    batch_3x3=args.batch_3x3, weighted_ida=args.weighted_ida)
     if not run_batch(files, args.outdir or default_out, args.max_nodes, options, deadline,
-                     workers=args.file_workers, native=args.native):
+                     workers=args.file_workers, native=args.native, prioritize_nodes=args.prioritize_nodes):
         if args.file_workers > 1 and deadline is not None:
             print("Достигнут общий лимит времени. Записанные результаты сохранены.", file=sys.stderr)
         raise SystemExit(124)

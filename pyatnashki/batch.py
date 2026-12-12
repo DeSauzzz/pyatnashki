@@ -51,7 +51,8 @@ def _serial_attempts(take, options, save):
         yield task, result, True
 
 
-def run_batch(files, outdir, max_nodes, options, deadline=None, *, workers=1, native=False):
+def run_batch(files, outdir, max_nodes, options, deadline=None, *, workers=1, native=False,
+              prioritize_nodes=None):
     """При общем дедлайне сначала даёт короткую попытку каждому файлу."""
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -80,7 +81,7 @@ def run_batch(files, outdir, max_nodes, options, deadline=None, *, workers=1, na
             index, limit = first_index, first_limit
             first_index += 1
         elif pending:
-            _, previous, index = heappop(pending)
+            _, _, previous, index = heappop(pending)
             limit = min(max_nodes, 4 * previous)
         else:
             return None
@@ -128,7 +129,9 @@ def run_batch(files, outdir, max_nodes, options, deadline=None, *, workers=1, na
                 job.result.time = f"{job.spent:.3f}"
                 result = job.result
                 if limit < max_nodes and result.result in _LIMITED:
-                    heappush(pending, (_priority(job, duration), limit, index))
+                    next_limit = min(max_nodes, 4 * limit)
+                    deeper = prioritize_nodes is not None and next_limit > prioritize_nodes
+                    heappush(pending, (deeper, _priority(job, duration), limit, index))
                 print(f"{result.test}: {result.result}" + (f" ({result.detail})" if result.detail else ""))
     finally:
         summarize()
